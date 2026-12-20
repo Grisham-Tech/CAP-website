@@ -1668,7 +1668,9 @@ export class MemoryRepository implements SubmissionsRepository {
 
     this.checkScheduledTasks();
     const now = new Date();
-    return this.tasks.map((task) => {
+    return this.tasks
+      .filter((task) => task.state === "Live" || task.state === "Closed")
+      .map((task) => {
       const submission = this.submissions.find(
         (s) => s.taskId === task.id && s.participantId === participantId
       );
@@ -2163,6 +2165,34 @@ export class MemoryRepository implements SubmissionsRepository {
         });
       }
       return clone;
+    });
+  }
+
+  public async deleteTask(id: string): Promise<void> {
+    return this.lock(() => {
+      const index = this.tasks.findIndex((t) => t.id === id);
+      if (index === -1) {
+        throw new ApiError(404, "NOT_FOUND", `Task '${id}' not found.`);
+      }
+      const task = this.tasks[index];
+      if (this.submissions.some((s) => s.taskId === id)) {
+        throw new ApiError(
+          409,
+          "CONFLICT",
+          `Task '${task.title}' has participant submissions and cannot be deleted. Close or archive it instead.`
+        );
+      }
+      if (this.quizResponses.some((r) => r.taskId === id)) {
+        throw new ApiError(
+          409,
+          "CONFLICT",
+          `Task '${task.title}' has participant quiz responses and cannot be deleted. Close or archive it instead.`
+        );
+      }
+      this.taskAssignments = this.taskAssignments.filter((a) => a.taskId !== id);
+      this.extensions = this.extensions.filter((e) => e.taskId !== id);
+      this.quizzes = this.quizzes.filter((q) => q.taskId !== id);
+      this.tasks.splice(index, 1);
     });
   }
 

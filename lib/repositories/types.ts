@@ -527,6 +527,7 @@ export interface SubmissionsRepository {
   createTask(params: CreateTaskParams, actor: AdminUser): Promise<Task>;
   updateTask(id: string, patch: Partial<CreateTaskParams>, actor: AdminUser): Promise<Task>;
   duplicateTask(id: string, actor: AdminUser): Promise<Task>;
+  deleteTask(id: string, actor: AdminUser): Promise<void>;
   getTaskReport(taskId: string): Promise<TaskReport>;
 
   // In-Site Quizzes (PRD 6.1 D)

@@ -21,13 +21,22 @@ export interface ParticipantSessionData {
   expiresAt: number;
 }
 
+export interface ParticipantSignupData {
+  purpose: "participant_signup";
+  email: string;
+  name: string;
+  expiresAt: number;
+}
+
 const SESSION_COOKIE_NAME = "cap_admin_session";
 const PARTICIPANT_COOKIE_NAME = "cap_participant_session";
+const PARTICIPANT_SIGNUP_COOKIE_NAME = "cap_participant_signup";
 
 // PRD Section 7 & 14 policy: 30 minutes idle timeout, 8 hours maximum session duration
 export const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8 hours
 export const PARTICIPANT_SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for participants
+export const PARTICIPANT_SIGNUP_DURATION_MS = 15 * 60 * 1000; // 15 minutes to finish registration
 
 function getSecretKey(): string {
   const secret = process.env.SESSION_SECRET;
@@ -210,4 +219,78 @@ export function verifyParticipantSessionToken(token: string): ParticipantSession
   }
 }
 
-export { SESSION_COOKIE_NAME, PARTICIPANT_COOKIE_NAME };
+/**
+ * Creates a short-lived signed token proving the email was verified by Google
+ * during the signup flow. It is only valid for completing participant registration.
+ */
+export function createParticipantSignupToken(
+  profile: { email: string; name: string },
+  durationMs: number = PARTICIPANT_SIGNUP_DURATION_MS
+): string {
+  const payload: ParticipantSignupData = {
+    purpose: "participant_signup",
+    email: profile.email.trim().toLowerCase(),
+    name: profile.name.trim(),
+    expiresAt: Date.now() + durationMs,
+  };
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto
+    .createHmac("sha256", getSecretKey())
+    .update(payloadB64)
+    .digest("base64url");
+
+  return `${payloadB64}.${signature}`;
+}
+
+/**
+ * Verifies a signed signup-verification token.
+ */
+export function verifyParticipantSignupToken(token: string): ParticipantSignupData | null {
+  if (!token || typeof token !== "string") return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+
+  const [payloadB64, signature] = parts;
+  if (!payloadB64 || !signature) return null;
+
+  try {
+    const expectedSignature = crypto
+      .createHmac("sha256", getSecretKey())
+      .update(payloadB64)
+      .digest("base64url");
+
+    const sigBuf = Buffer.from(signature);
+    const expectedBuf = Buffer.from(expectedSignature);
+
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+
+    const payload = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8")
+    ) as Partial<ParticipantSignupData>;
+
+    if (
+      payload.purpose !== "participant_signup" ||
+      typeof payload.email !== "string" ||
+      !payload.email ||
+      typeof payload.name !== "string" ||
+      typeof payload.expiresAt !== "number" ||
+      Date.now() > payload.expiresAt
+    ) {
+      return null;
+    }
+
+    return payload as ParticipantSignupData;
+  } catch {
+    return null;
+  }
+}
+
+export {
+  SESSION_COOKIE_NAME,
+  PARTICIPANT_COOKIE_NAME,
+  PARTICIPANT_SIGNUP_COOKIE_NAME,
+};

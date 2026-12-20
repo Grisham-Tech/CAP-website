@@ -1,12 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
+import { getParticipantLandingPath } from "@/lib/portal/routes";
 
-export default function SignupPage() {
+function SignupContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const errParam = searchParams?.get("error");
   const [checking, setChecking] = useState(true);
 
   // If already logged in, skip to dashboard
@@ -15,8 +18,8 @@ export default function SignupPage() {
       try {
         const res = await fetch("/api/participant/me");
         const data = await res.json();
-        if (data.authenticated) {
-          router.replace("/portal/status");
+        if (data.authenticated && data.participant) {
+          router.replace(getParticipantLandingPath(data.participant));
           return;
         }
       } catch {
@@ -60,6 +63,21 @@ export default function SignupPage() {
           Sign up with your Google account to begin your registration as a Campus Ambassador.
         </p>
 
+        {errParam === "oauth_not_configured" && (
+          <div className={styles.noticeWarning} style={{ marginBottom: 20 }}>
+            <strong style={{ display: "block", marginBottom: 4, fontWeight: 700 }}>Google Sign-Up Unavailable</strong>
+            {process.env.NODE_ENV === "development"
+              ? "Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env, then restart the dev server."
+              : "Google sign-up is temporarily unavailable. Please try again later or contact the CAP team."}
+          </div>
+        )}
+
+        {errParam === "rate_limited" && (
+          <div className={styles.noticeWarning} style={{ marginBottom: 20 }}>
+            Too many attempts. Please wait a few moments before trying again.
+          </div>
+        )}
+
         {/* Google Sign-up button */}
         <a href="/api/auth/google?portal=signup" className={styles.googleBtn}>
           <svg
@@ -86,5 +104,21 @@ export default function SignupPage() {
 
       </div>
     </div>
+  );
+}
+
+export default function SignupPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className={styles.authPage}>
+          <div className={styles.card} style={{ textAlign: "center", color: "#94a3b8" }}>
+            Loading…
+          </div>
+        </div>
+      }
+    >
+      <SignupContent />
+    </Suspense>
   );
 }

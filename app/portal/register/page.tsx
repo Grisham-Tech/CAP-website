@@ -105,8 +105,8 @@ function RegisterContent() {
         throw new Error(body.error?.message || body.message || "Registration failed. Please check your details.");
       }
 
-      // Registration done — send to login (Google sign-in) page
-      router.push("/portal/login?notice=registered");
+      // Registration signs the participant in and activates the account immediately.
+      router.replace("/portal/dashboard");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed.");
     } finally {

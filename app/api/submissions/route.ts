@@ -1,6 +1,7 @@
 import { assertSameOrigin, jsonError, readBody } from "@/lib/admin/http";
 import { submitSubmission } from "@/lib/admin/store";
 import { ApiError, getParticipantSession } from "@/lib/admin/auth";
+import { requireActiveParticipant } from "@/lib/admin/participant-access";
 import { checkRateLimit, getClientIp } from "@/lib/admin/rate-limit";
 import { parseStrict, submitSchema } from "@/lib/admin/schemas";
 
@@ -27,6 +28,8 @@ export async function POST(request: Request) {
     if (session.participantId !== data.participantId) {
       throw new ApiError(403, "FORBIDDEN", "You cannot submit on behalf of another participant.");
     }
+
+    await requireActiveParticipant(session.participantId);
 
     const result = await submitSubmission({
       taskId: data.taskId,

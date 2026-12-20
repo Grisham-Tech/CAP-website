@@ -180,6 +180,19 @@ export default function TasksPanel({ canManage }: Props) {
     }
   };
 
+  const removeTask = async (task: Task) => {
+    if (!window.confirm(`Delete "${task.title}"? This cannot be undone.`)) return;
+    setError(null);
+    try {
+      await request(`/api/admin/tasks/${task.id}`, { method: "DELETE" });
+      setNotice(`Deleted "${task.title}".`);
+      if (editing?.id === task.id) closeModal();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to delete task.");
+    }
+  };
+
   const openReport = async (task: Task) => {
     setReportLoading(true);
     setReport(null);
@@ -288,6 +301,13 @@ export default function TasksPanel({ canManage }: Props) {
                                 Close
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className={`${styles.btn} ${styles.btnSmall} ${styles.btnDanger}`}
+                              onClick={() => void removeTask(task)}
+                            >
+                              Delete
+                            </button>
                           </>
                         )}
                       </div>

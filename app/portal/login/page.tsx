@@ -4,6 +4,7 @@ import { Suspense, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
+import { getParticipantLandingPath } from "@/lib/portal/routes";
 
 function LoginContent() {
   const router = useRouter();
@@ -18,8 +19,8 @@ function LoginContent() {
       try {
         const res = await fetch("/api/participant/me");
         const data = await res.json();
-        if (data.authenticated) {
-          router.replace("/portal/status");
+        if (data.authenticated && data.participant) {
+          router.replace(getParticipantLandingPath(data.participant));
         }
       } catch {
         // Not logged in
@@ -49,16 +50,12 @@ function LoginContent() {
           </div>
         )}
 
-        {notice === "registered" && (
-          <div className={styles.noticeSuccess}>
-            Registration complete! Sign in with Google to access your dashboard.
-          </div>
-        )}
-
         {errParam === "oauth_not_configured" && (
           <div className={styles.noticeWarning}>
-            <strong style={{ display: "block", marginBottom: 4, fontWeight: 700 }}>Google OAuth Not Configured</strong>
-            Use the email login below to sign in with your registered email address.
+            <strong style={{ display: "block", marginBottom: 4, fontWeight: 700 }}>Google Sign-In Unavailable</strong>
+            {process.env.NODE_ENV === "development"
+              ? "Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env, then restart the dev server."
+              : "Google sign-in is temporarily unavailable. Please try again later or contact the CAP team."}
           </div>
         )}
 

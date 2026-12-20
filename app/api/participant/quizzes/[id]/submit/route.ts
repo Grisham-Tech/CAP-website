@@ -5,6 +5,7 @@
  */
 import { getRepository } from "@/lib/repositories";
 import { getParticipantSession } from "@/lib/admin/auth";
+import { requireActiveParticipant } from "@/lib/admin/participant-access";
 import { parseStrict, submitQuizSchema } from "@/lib/admin/schemas";
 import { jsonError, ensureDynamicConnection, readBody } from "@/lib/admin/http";
 import { ApiError } from "@/lib/admin/auth";
@@ -28,6 +29,8 @@ export async function POST(
     if (data.participantId !== session.participantId) {
       throw new ApiError(403, "FORBIDDEN", "Participants may only submit their own quiz attempts.");
     }
+
+    await requireActiveParticipant(session.participantId);
 
     const repo = getRepository();
 

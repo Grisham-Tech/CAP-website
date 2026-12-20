@@ -6,6 +6,7 @@
  */
 import { getRepository } from "@/lib/repositories";
 import { getParticipantSession } from "@/lib/admin/auth";
+import { requireActiveParticipant } from "@/lib/admin/participant-access";
 import { jsonError, ensureDynamicConnection } from "@/lib/admin/http";
 import { ApiError } from "@/lib/admin/auth";
 
@@ -19,6 +20,8 @@ export async function GET(
     if (!session) {
       throw new ApiError(401, "UNAUTHENTICATED", "Sign in is required.");
     }
+
+    await requireActiveParticipant(session.participantId);
 
     const { id: taskId } = await params;
     const repo = getRepository();

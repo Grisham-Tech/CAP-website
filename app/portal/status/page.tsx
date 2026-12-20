@@ -1,77 +1,60 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
+import { isParticipantAccepted } from "@/lib/admin/types";
 
-type AppStatus = "loading" | "pending" | "approved" | "rejected" | "unauthenticated";
+type AccessState = "loading" | "pending" | "inactive" | "unauthenticated";
 
-// Poll every 10 seconds while status is still "pending"
-const POLL_INTERVAL_MS = 10_000;
-
-function resolveStatus(status: string | null | undefined): AppStatus {
-  if (!status) return "pending";
-  const s = status.toLowerCase().trim();
-  if (s === "active" || s === "accepted") return "approved";
-  if (s === "inactive" || s === "rejected") return "rejected";
-  return "pending";
+function resolveBlockedStatus(status: string | null | undefined): "pending" | "inactive" {
+  const normalized = (status || "").toLowerCase().trim();
+  return normalized === "inactive" || normalized === "rejected" ? "inactive" : "pending";
 }
 
 export default function ApplicationStatusPage() {
   const router = useRouter();
-  const [appStatus, setAppStatus] = useState<AppStatus>("loading");
+  const [accessState, setAccessState] = useState<AccessState>("loading");
   const [participantName, setParticipantName] = useState<string>("");
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const fetchStatus = useCallback(async (): Promise<AppStatus> => {
-    try {
-      const res = await fetch("/api/participant/me", { cache: "no-store" });
-      const data = await res.json() as { authenticated: boolean; participant?: { name?: string; status?: string } };
-
-      if (!data.authenticated || !data.participant) {
-        return "unauthenticated";
-      }
-
-      setParticipantName(data.participant.name || "");
-      return resolveStatus(data.participant.status);
-    } catch {
-      return "unauthenticated";
-    }
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
 
-    const run = async () => {
-      const status = await fetchStatus();
-      if (!cancelled) setAppStatus(status);
-    };
+    async function load() {
+      try {
+        const res = await fetch("/api/participant/me", { cache: "no-store" });
+        const data = await res.json() as {
+          authenticated: boolean;
+          participant?: { name?: string; status?: string | null };
+        };
 
-    void run();
-
-    intervalRef.current = setInterval(async () => {
-      const status = await fetchStatus();
-      if (!cancelled) {
-        setAppStatus(status);
-        if (status !== "pending" && intervalRef.current) {
-          clearInterval(intervalRef.current);
-          intervalRef.current = null;
+        if (!data.authenticated || !data.participant) {
+          if (!cancelled) setAccessState("unauthenticated");
+          return;
         }
-      }
-    }, POLL_INTERVAL_MS);
 
+        if (isParticipantAccepted(data.participant)) {
+          router.replace("/portal/dashboard");
+          return;
+        }
+
+        if (!cancelled) {
+          setParticipantName(data.participant.name || "");
+          setAccessState(resolveBlockedStatus(data.participant.status));
+        }
+      } catch {
+        if (!cancelled) setAccessState("unauthenticated");
+      }
+    }
+
+    void load();
     return () => {
       cancelled = true;
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
-      }
     };
-  }, [fetchStatus]);
+  }, [router]);
 
   const handleSignOut = async () => {
-    if (intervalRef.current) clearInterval(intervalRef.current);
     try {
       await fetch("/api/participant/logout", { method: "POST" });
     } finally {
@@ -79,19 +62,17 @@ export default function ApplicationStatusPage() {
     }
   };
 
-  // ── Loading ──────────────────────────────────────────────────────────
-  if (appStatus === "loading") {
+  if (accessState === "loading") {
     return (
       <div className={styles.authPage}>
         <div className={styles.card} style={{ textAlign: "center" }}>
-          <div style={{ color: "#9ca3af", fontSize: 14 }}>Checking your application…</div>
+          <div style={{ color: "#9ca3af", fontSize: 14 }}>Checking your account access…</div>
         </div>
       </div>
     );
   }
 
-  // ── Not authenticated ────────────────────────────────────────────────
-  if (appStatus === "unauthenticated") {
+  if (accessState === "unauthenticated") {
     return (
       <div className={styles.authPage}>
         <Link href="/" className={styles.backHomeLink}>
@@ -107,54 +88,34 @@ export default function ApplicationStatusPage() {
     );
   }
 
-  // ── Status configs ───────────────────────────────────────────────────
   const config = {
     pending: {
-      icon: "🕐",
+      icon: "⏳",
       iconBg: "rgba(234,179,8,0.12)",
       iconBorder: "rgba(234,179,8,0.4)",
       iconColor: "#fde047",
-      badge: "UNDER REVIEW",
+      badge: "ACCESS PENDING",
       badgeBg: "rgba(234,179,8,0.12)",
       badgeBorder: "rgba(234,179,8,0.4)",
       badgeColor: "#fde047",
-      headline: "Your application is\nUnder Review",
+      headline: "Your portal access is pending",
       headlineColor: "#fde047",
-      body: "Our team is currently reviewing your registration. You'll be notified once a decision has been made. This usually takes 1–3 business days.",
-      cta: null,
+      body: "Your account access is currently pending. Please contact the CAP team or an administrator for assistance.",
     },
-    approved: {
-      icon: "✓",
-      iconBg: "rgba(34,197,94,0.12)",
-      iconBorder: "rgba(34,197,94,0.4)",
-      iconColor: "#86efac",
-      badge: "APPROVED",
-      badgeBg: "rgba(34,197,94,0.12)",
-      badgeBorder: "rgba(34,197,94,0.4)",
-      badgeColor: "#86efac",
-      headline: "Congratulations!\nYour application is Approved",
-      headlineColor: "#86efac",
-      body: "Welcome to the Campus Ambassador Program! You now have full access to the participant portal where you can view missions, submit tasks, and track your progress on the leaderboard.",
-      cta: {
-        label: "Go to Student Portal",
-        href: "/portal/dashboard",
-      },
-    },
-    rejected: {
+    inactive: {
       icon: "✕",
       iconBg: "rgba(239,68,68,0.12)",
       iconBorder: "rgba(239,68,68,0.4)",
       iconColor: "#fca5a5",
-      badge: "NOT APPROVED",
+      badge: "ACCOUNT INACTIVE",
       badgeBg: "rgba(239,68,68,0.12)",
       badgeBorder: "rgba(239,68,68,0.4)",
       badgeColor: "#fca5a5",
-      headline: "Sorry, your application\nwas not approved",
+      headline: "Your account is inactive",
       headlineColor: "#fca5a5",
-      body: "Unfortunately your application did not meet the requirements at this time. If you believe this is a mistake or have questions, please reach out to the CAP team.",
-      cta: null,
+      body: "Your portal access has been set to inactive. Please contact the CAP team or an administrator for assistance.",
     },
-  }[appStatus];
+  }[accessState];
 
   return (
     <div className={styles.authPage}>
@@ -224,7 +185,6 @@ export default function ApplicationStatusPage() {
             color: config.headlineColor,
             margin: "0 0 16px",
             lineHeight: 1.3,
-            whiteSpace: "pre-line",
           }}
         >
           {config.headline}
@@ -242,35 +202,6 @@ export default function ApplicationStatusPage() {
           {config.body}
         </p>
 
-        {/* Live polling indicator — only while pending */}
-        {appStatus === "pending" && (
-          <p style={{ fontSize: 11, color: "#4b5563", marginBottom: 24, letterSpacing: "0.04em" }}>
-            <span style={{
-              display: "inline-block",
-              width: 7,
-              height: 7,
-              borderRadius: "50%",
-              background: "#fde047",
-              marginRight: 6,
-              verticalAlign: "middle",
-              animation: "pulse 2s infinite",
-            }} />
-            Checking for updates automatically…
-          </p>
-        )}
-
-        {/* CTA — only for approved */}
-        {config.cta && (
-          <Link
-            href={config.cta.href}
-            className={styles.buttonPrimary}
-            style={{ display: "block", textDecoration: "none", marginBottom: 20 }}
-          >
-            {config.cta.label} →
-          </Link>
-        )}
-
-        {/* Sign out button — styled and visible */}
         <button
           onClick={handleSignOut}
           className={styles.buttonSecondary}
@@ -279,13 +210,6 @@ export default function ApplicationStatusPage() {
           Sign Out
         </button>
       </div>
-
-      <style>{`
-        @keyframes pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.3; }
-        }
-      `}</style>
     </div>
   );
 }

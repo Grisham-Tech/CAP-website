@@ -2324,7 +2324,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         branch: input.branch?.trim() || null,
         year: input.year?.trim() || null,
         phone: input.phone?.trim() || null,
-        status: "Pending Approval",
+        status: "Active",
         totalPoints: 0,
         rank: null,
       });
@@ -2339,6 +2339,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         rollNumber: rollNumber || "",
         totalPoints: 0,
         rank: nextNum,
+        status: "Active",
       };
     });
   }
@@ -2350,7 +2351,11 @@ export class DrizzleRepository implements SubmissionsRepository {
     }
 
     await this.autoPublishScheduledTasks();
-    const tasksRows = await this.db.select().from(schema.tasks).orderBy(schema.tasks.title);
+    const tasksRows = await this.db
+      .select()
+      .from(schema.tasks)
+      .where(inArray(schema.tasks.state, ["Live", "Closed"]))
+      .orderBy(schema.tasks.title);
     const now = new Date();
 
     const result: ParticipantTaskView[] = [];
@@ -3202,6 +3207,52 @@ export class DrizzleRepository implements SubmissionsRepository {
       },
       actor
     );
+  }
+
+  public async deleteTask(id: string, actor: AdminUser): Promise<void> {
+    const [existing] = await this.db.select().from(schema.tasks).where(eq(schema.tasks.id, id));
+    if (!existing) {
+      throw new ApiError(404, "NOT_FOUND", `Task '${id}' not found.`);
+    }
+
+    const [submission] = await this.db
+      .select({ id: schema.submissions.id })
+      .from(schema.submissions)
+      .where(eq(schema.submissions.taskId, id))
+      .limit(1);
+    if (submission) {
+      throw new ApiError(
+        409,
+        "CONFLICT",
+        `Task '${existing.title}' has participant submissions and cannot be deleted. Close or archive it instead.`
+      );
+    }
+
+    const [response] = await this.db
+      .select({ id: schema.quizResponses.id })
+      .from(schema.quizResponses)
+      .where(eq(schema.quizResponses.taskId, id))
+      .limit(1);
+    if (response) {
+      throw new ApiError(
+        409,
+        "CONFLICT",
+        `Task '${existing.title}' has participant quiz responses and cannot be deleted. Close or archive it instead.`
+      );
+    }
+
+    await this.db.delete(schema.taskAssignments).where(eq(schema.taskAssignments.taskId, id));
+    await this.db.delete(schema.extensions).where(eq(schema.extensions.taskId, id));
+    await this.db.delete(schema.quizzes).where(eq(schema.quizzes.taskId, id));
+    await this.db.delete(schema.tasks).where(eq(schema.tasks.id, id));
+    await this.db.insert(schema.historyAuditLogs).values({
+      id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      entity: "task",
+      entityId: id,
+      action: "delete",
+      oldValue: existing,
+      changedBy: actor.id,
+    });
   }
 
   public async getTaskReport(taskId: string): Promise<TaskReport> {

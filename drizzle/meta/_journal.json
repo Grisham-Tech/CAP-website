@@ -43,6 +43,13 @@
       "when": 1792398032333,
       "tag": "0005_task_scheduled_at_and_adj_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1792398032334,
+      "tag": "0006_activate_pending_participants",
+      "breakpoints": true
     }
   ]
 }

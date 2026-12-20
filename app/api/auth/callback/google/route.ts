@@ -11,8 +11,13 @@ import {
   SESSION_COOKIE_NAME,
   createParticipantSessionToken,
   PARTICIPANT_COOKIE_NAME,
+  createParticipantSignupToken,
+  PARTICIPANT_SIGNUP_COOKIE_NAME,
+  PARTICIPANT_SIGNUP_DURATION_MS,
+  PARTICIPANT_SESSION_DURATION_MS,
 } from "@/lib/admin/session";
 import { findParticipant } from "@/lib/admin/store";
+import { getParticipantLandingPath } from "@/lib/portal/routes";
 import { NextResponse } from "next/server";
 
 export async function GET(request: Request) {
@@ -58,17 +63,46 @@ export async function GET(request: Request) {
     // 4. Exchange authorization code for Google profile
     const profile = await exchangeGoogleCodeForProfile(code);
 
+    const clearOAuthCookies = (response: NextResponse) => {
+      response.cookies.set("cap_oauth_portal", "", {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        maxAge: 0,
+      });
+      response.cookies.set(OAUTH_STATE_COOKIE, "", {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        maxAge: 0,
+      });
+    };
+
+    const setSignupVerification = (response: NextResponse) => {
+      response.cookies.set(
+        PARTICIPANT_SIGNUP_COOKIE_NAME,
+        createParticipantSignupToken({ email: profile.email, name: profile.name }),
+        {
+          path: "/",
+          httpOnly: true,
+          sameSite: "lax",
+          maxAge: PARTICIPANT_SIGNUP_DURATION_MS / 1000,
+          secure: process.env.NODE_ENV === "production",
+        }
+      );
+    };
+
     // 5a. Handle Signup OAuth Flow (new registration via Google)
     if (isSignup) {
-      // Always redirect to the registration form with email + name pre-filled
+      // Redirect to the registration form with email + name pre-filled and a
+      // short-lived signed token proving this email was verified by Google.
       const regUrl = new URL("/portal/register", request.url);
       regUrl.searchParams.set("email", profile.email);
       regUrl.searchParams.set("name", profile.name);
 
       const response = NextResponse.redirect(regUrl);
-      // Clear portal cookie
-      response.cookies.set("cap_oauth_portal", "", { path: "/", httpOnly: true, sameSite: "lax", maxAge: 0 });
-      response.cookies.set(OAUTH_STATE_COOKIE, "", { path: "/", httpOnly: true, sameSite: "lax", maxAge: 0 });
+      setSignupVerification(response);
+      clearOAuthCookies(response);
       return response;
     }
 
@@ -76,12 +110,16 @@ export async function GET(request: Request) {
     if (isParticipant) {
       const participant = await findParticipant(profile.email);
       if (!participant) {
-        // Participant not found — send to sign-up flow instead
+        // Participant not found — let them complete registration with this verified Google email
         const regUrl = new URL("/portal/register", request.url);
         regUrl.searchParams.set("email", profile.email);
         regUrl.searchParams.set("name", profile.name);
         regUrl.searchParams.set("notice", "not_registered");
-        return NextResponse.redirect(regUrl);
+
+        const response = NextResponse.redirect(regUrl);
+        setSignupVerification(response);
+        clearOAuthCookies(response);
+        return response;
       }
 
       // Generate signed participant session token (30 days validity)
@@ -91,31 +129,26 @@ export async function GET(request: Request) {
         name: participant.name,
       });
 
-      const dashUrl = new URL("/portal/status", request.url);
-      const response = NextResponse.redirect(dashUrl);
+      const landingUrl = new URL(getParticipantLandingPath(participant), request.url);
+      const response = NextResponse.redirect(landingUrl);
 
       response.cookies.set(PARTICIPANT_COOKIE_NAME, sessionToken, {
         path: "/",
         httpOnly: true,
         sameSite: "lax",
-        maxAge: 30 * 24 * 60 * 60,
+        maxAge: PARTICIPANT_SESSION_DURATION_MS / 1000,
         secure: process.env.NODE_ENV === "production",
       });
 
-      response.cookies.set(OAUTH_STATE_COOKIE, "", {
+      // Any previous signup verification is no longer needed
+      response.cookies.set(PARTICIPANT_SIGNUP_COOKIE_NAME, "", {
         path: "/",
         httpOnly: true,
         sameSite: "lax",
         maxAge: 0,
       });
 
-      response.cookies.set("cap_oauth_portal", "", {
-        path: "/",
-        httpOnly: true,
-        sameSite: "lax",
-        maxAge: 0,
-      });
-
+      clearOAuthCookies(response);
       return response;
     }
 

@@ -1,6 +1,7 @@
 /**
  * GET   /api/admin/tasks/[id]  — get task detail (PRD 6.2 D)
  * PATCH /api/admin/tasks/[id]  — update task (including state transitions)
+ * DELETE /api/admin/tasks/[id] — delete task (when it has no submissions)
  */
 import { requireCapability } from "@/lib/admin/auth";
 import { getRepository } from "@/lib/repositories";
@@ -41,6 +42,22 @@ export async function PATCH(
     const repo = getRepository();
     const task = await repo.updateTask(id, data, user);
     return Response.json({ task });
+  } catch (error) {
+    return jsonError(error);
+  }
+}
+
+export async function DELETE(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  await ensureDynamicConnection();
+  try {
+    const user = await requireCapability("tasks.manage", request);
+    const { id } = await params;
+    const repo = getRepository();
+    await repo.deleteTask(id, user);
+    return Response.json({ ok: true });
   } catch (error) {
     return jsonError(error);
   }

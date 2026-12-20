@@ -12,7 +12,7 @@ export async function GET(request: Request) {
   const portal = url.searchParams.get("portal"); // "participant" | "signup" | null (admin)
   const isParticipant = portal === "participant";
   const isSignup = portal === "signup";
-  const loginPath = (isParticipant || isSignup) ? "/portal/login" : "/admin/login";
+  const loginPath = isSignup ? "/portal/signup" : isParticipant ? "/portal/login" : "/admin/login";
 
   // 1. Rate limiting (max 15 attempts per 5 minutes per IP)
   const ip = getClientIp(request);

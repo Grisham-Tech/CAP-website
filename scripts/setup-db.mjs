@@ -70,7 +70,7 @@ const STATEMENTS = [
     city            text,
     roll_number     text         NOT NULL DEFAULT '',
     social_handles  jsonb,
-    status          text         NOT NULL DEFAULT 'Pending Approval',
+    status          text         NOT NULL DEFAULT 'Active',
     total_points    integer      NOT NULL DEFAULT 0,
     rank            integer,
     terms_accepted_at timestamptz,

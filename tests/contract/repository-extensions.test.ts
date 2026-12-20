@@ -513,6 +513,51 @@ function runExtensionTests(
       );
     });
 
+    it("deletes tasks without submissions but rejects tasks that already have submissions", async () => {
+      const created = await repo.createTask(
+        {
+          title: "Deletable Task",
+          maxPoints: 10,
+          deadline: new Date(Date.now() + 24 * 60 * 60 * 1000),
+          state: "Draft",
+        },
+        superAdmin
+      );
+
+      await repo.deleteTask(created.id, superAdmin);
+      assert.equal(await repo.getTaskById(created.id), null, "the task should be removed");
+
+      await assert.rejects(
+        () => repo.deleteTask("task-poster", superAdmin),
+        /cannot be deleted/i
+      );
+      assert.ok(await repo.getTaskById("task-poster"), "task with submissions must remain");
+    });
+
+    it("hides draft and scheduled tasks from participants", async () => {
+      const deadline = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const draft = await repo.createTask(
+        { title: "Hidden Draft Task", maxPoints: 10, deadline, state: "Draft" },
+        superAdmin
+      );
+      const scheduled = await repo.createTask(
+        {
+          title: "Hidden Scheduled Task",
+          maxPoints: 10,
+          deadline,
+          scheduledAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          state: "Scheduled",
+        },
+        superAdmin
+      );
+
+      const visible = await repo.getParticipantTasks("CAP-0001");
+      const visibleIds = visible.map((view) => view.task.id);
+      assert.ok(!visibleIds.includes(draft.id), "draft tasks must not be visible");
+      assert.ok(!visibleIds.includes(scheduled.id), "unreleased scheduled tasks must not be visible");
+      assert.ok(visibleIds.includes("task-poster"), "live tasks must remain visible");
+    });
+
     it("cleanup", async () => {
       if (cleanupFn) await cleanupFn();
     });

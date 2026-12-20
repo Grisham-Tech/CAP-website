@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import styles from "./portal.module.css";
+import { getParticipantLandingPath } from "@/lib/portal/routes";
 
 export default function PortalIndex() {
   const router = useRouter();
@@ -13,7 +14,7 @@ export default function PortalIndex() {
         const res = await fetch("/api/participant/me");
         const data = await res.json();
         if (data.authenticated && data.participant) {
-          router.replace("/portal/status");
+          router.replace(getParticipantLandingPath(data.participant));
         } else {
           router.replace("/portal/login");
         }

@@ -638,6 +638,50 @@
   gap: 20px;
 }
 
+.comingSoonCard {
+  background: rgba(14, 20, 17, 0.72);
+  border: 1px solid rgba(212, 173, 97, 0.28);
+  border-radius: 16px;
+  padding: 56px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  box-shadow: 0 20px 40px -24px rgba(0, 0, 0, 0.7);
+}
+
+.comingSoonBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgba(212, 173, 97, 0.12);
+  border: 1px solid rgba(212, 173, 97, 0.35);
+  color: #e5ca7e;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.comingSoonTitle {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.02em;
+}
+
+.comingSoonText {
+  margin: 0;
+  max-width: 480px;
+  color: #9ca3af;
+  font-size: 14px;
+  line-height: 1.65;
+}
+
 .missionCard {
   background: rgba(14, 20, 17, 0.8);
   border: 1px solid rgba(212, 173, 97, 0.22);

@@ -6,6 +6,7 @@ import Link from "next/link";
 import styles from "../portal.module.css";
 import type { ParticipantTaskView } from "@/lib/repositories/types";
 import { isParticipantAccepted, type Participant } from "@/lib/admin/types";
+import { areMissionsReleased, MISSIONS_RELEASE_LABEL } from "@/lib/missions-release";
 
 const formatIST = (dateString?: string | null) => {
   if (!dateString) return "N/A";
@@ -38,6 +39,7 @@ export default function StudentDashboardPage() {
 
   const [participant, setParticipant] = useState<Participant | null>(null);
   const [tasks, setTasks] = useState<ParticipantTaskView[]>([]);
+  const [missionsReleased, setMissionsReleased] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"all" | "action" | "review" | "completed">("all");
@@ -67,8 +69,13 @@ export default function StudentDashboardPage() {
         return;
       }
       const tasksData = await tasksRes.json();
-      if (tasksData.ok && tasksData.tasks) {
-        setTasks(tasksData.tasks);
+      if (tasksData.ok) {
+        const released =
+          typeof tasksData.missionsReleased === "boolean"
+            ? tasksData.missionsReleased
+            : areMissionsReleased();
+        setMissionsReleased(released);
+        setTasks(released && Array.isArray(tasksData.tasks) ? tasksData.tasks : []);
       }
     } catch {
       router.replace("/portal/login");
@@ -314,13 +321,24 @@ export default function StudentDashboardPage() {
 
           <div className={styles.statCard}>
             <span className={styles.statLabel}>Missions Completed</span>
-            <span className={styles.statValue} style={{ color: "#86efac" }}>
-              {tasks.filter((t) => t.submission?.status === "approved").length}
-              <span style={{ fontSize: 16, color: "#6b7280", fontWeight: 400 }}> / {tasks.length}</span>
-            </span>
-            <span className={styles.statMeta}>
-              {tasks.filter((t) => t.submission?.status === "needs_changes").length} need attention
-            </span>
+            {missionsReleased ? (
+              <>
+                <span className={styles.statValue} style={{ color: "#86efac" }}>
+                  {tasks.filter((t) => t.submission?.status === "approved").length}
+                  <span style={{ fontSize: 16, color: "#6b7280", fontWeight: 400 }}> / {tasks.length}</span>
+                </span>
+                <span className={styles.statMeta}>
+                  {tasks.filter((t) => t.submission?.status === "needs_changes").length} need attention
+                </span>
+              </>
+            ) : (
+              <>
+                <span className={styles.statValue} style={{ color: "#e5ca7e" }}>
+                  —
+                </span>
+                <span className={styles.statMeta}>Coming {MISSIONS_RELEASE_LABEL}</span>
+              </>
+            )}
           </div>
         </section>
 
@@ -330,43 +348,55 @@ export default function StudentDashboardPage() {
             <div>
               <h2 className={styles.sectionTitle}>Program Missions & Submissions</h2>
               <p style={{ margin: "4px 0 0", color: "#9ca3af", fontSize: 13 }}>
-                Review assigned tasks, deadlines, late penalty policies, and reviewer feedback.
+                {missionsReleased
+                  ? "Review assigned tasks, deadlines, late penalty policies, and reviewer feedback."
+                  : "Assigned tasks, deadlines, and submissions will appear here once missions go live."}
               </p>
             </div>
 
-            <div className={styles.filterTabs}>
-              <button
-                type="button"
-                className={`${styles.filterTab} ${activeTab === "all" ? styles.active : ""}`}
-                onClick={() => setActiveTab("all")}
-              >
-                All ({tasks.length})
-              </button>
-              <button
-                type="button"
-                className={`${styles.filterTab} ${activeTab === "action" ? styles.active : ""}`}
-                onClick={() => setActiveTab("action")}
-              >
-                Action Needed ({tasks.filter((t) => !t.submission || t.submission.status === "needs_changes").length})
-              </button>
-              <button
-                type="button"
-                className={`${styles.filterTab} ${activeTab === "review" ? styles.active : ""}`}
-                onClick={() => setActiveTab("review")}
-              >
-                Under Review ({tasks.filter((t) => t.submission?.status === "pending_review").length})
-              </button>
-              <button
-                type="button"
-                className={`${styles.filterTab} ${activeTab === "completed" ? styles.active : ""}`}
-                onClick={() => setActiveTab("completed")}
-              >
-                Completed ({tasks.filter((t) => t.submission?.status === "approved" || t.submission?.status === "rejected").length})
-              </button>
-            </div>
+            {missionsReleased && (
+              <div className={styles.filterTabs}>
+                <button
+                  type="button"
+                  className={`${styles.filterTab} ${activeTab === "all" ? styles.active : ""}`}
+                  onClick={() => setActiveTab("all")}
+                >
+                  All ({tasks.length})
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.filterTab} ${activeTab === "action" ? styles.active : ""}`}
+                  onClick={() => setActiveTab("action")}
+                >
+                  Action Needed ({tasks.filter((t) => !t.submission || t.submission.status === "needs_changes").length})
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.filterTab} ${activeTab === "review" ? styles.active : ""}`}
+                  onClick={() => setActiveTab("review")}
+                >
+                  Under Review ({tasks.filter((t) => t.submission?.status === "pending_review").length})
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.filterTab} ${activeTab === "completed" ? styles.active : ""}`}
+                  onClick={() => setActiveTab("completed")}
+                >
+                  Completed ({tasks.filter((t) => t.submission?.status === "approved" || t.submission?.status === "rejected").length})
+                </button>
+              </div>
+            )}
           </div>
 
-          {filteredTasks.length === 0 ? (
+          {!missionsReleased ? (
+            <div className={styles.comingSoonCard}>
+              <span className={styles.comingSoonBadge}>✦ COMING SOON</span>
+              <h3 className={styles.comingSoonTitle}>Coming {MISSIONS_RELEASE_LABEL}</h3>
+              <p className={styles.comingSoonText}>
+                Program missions, deadlines, and submission links will automatically unlock here on {MISSIONS_RELEASE_LABEL}. Check back then to start completing tasks and earning points.
+              </p>
+            </div>
+          ) : filteredTasks.length === 0 ? (
             <div style={{ textAlign: "center", padding: "48px 20px", color: "#6b7280" }}>
               No missions found in this category.
             </div>

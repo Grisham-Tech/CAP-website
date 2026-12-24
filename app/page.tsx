@@ -35,18 +35,49 @@ const faqGroups = [
   ] },
 ];
 
-const benefits = [
-  { icon: "pass", title: "Free E-Summit 2026 passes", copy: "Attend E-Summit and take part in the entrepreneurship conversations." },
-  { icon: "percent", title: "Meet startup founders", copy: "Network with founders and learn from their experience." },
-  { icon: "learning", title: "One-to-one mentorship", copy: "Get mentorship from startup founders." },
-  { icon: "profile", title: "Get featured", copy: "Top performers may be featured on E-Cell IIT BHU social media." },
-  { icon: "video", title: "Entrepreneurship Masterclass", copy: "Access sessions focused on the startup journey." },
-  { icon: "medal", title: "BWU Cohort opportunity", copy: "Top participants can get an opportunity to enter the BWU Cohort and begin their entrepreneurship journey." },
-  { icon: "book", title: "Startup Helpbook", copy: "Access E-Cell IIT BHU’s curated guide to starting up." },
-  { icon: "ticket", title: "Newsletter feature", copy: "Top Campus Ambassadors may be featured in E-Cell IIT BHU’s weekly newsletter." },
-  { icon: "certificate", title: "Internship certificate", copy: "Receive a certificate of internship verified by E-Cell IIT BHU." },
-  { icon: "merch", title: "Sponsor goodies and resources", copy: "Get goodies, merchandise and learning resources from sponsors." },
+type BenefitCardItem = PublicContent["benefits"][number];
+
+const benefits: BenefitCardItem[] = [
+  { id: "fallback-pass", icon: "pass", title: "Free E-Summit 2026 passes", description: "Attend E-Summit and take part in the entrepreneurship conversations.", tier: "included", displayOrder: 1, status: "published", requiresConfirmation: false },
+  { id: "fallback-founders", icon: "percent", title: "Meet startup founders", description: "Network with founders and learn from their experience.", tier: "experience", displayOrder: 2, status: "published", requiresConfirmation: false },
+  { id: "fallback-mentorship", icon: "learning", title: "One-to-one mentorship", description: "Get mentorship from startup founders.", tier: "merit_based", displayOrder: 3, status: "published", requiresConfirmation: true },
+  { id: "fallback-feature", icon: "profile", title: "Get featured", description: "Top performers may be featured on E-Cell IIT BHU social media.", tier: "merit_based", displayOrder: 4, status: "published", requiresConfirmation: true },
+  { id: "fallback-masterclass", icon: "video", title: "Entrepreneurship Masterclass", description: "Access sessions focused on the startup journey.", tier: "experience", displayOrder: 5, status: "published", requiresConfirmation: false },
+  { id: "fallback-cohort", icon: "medal", title: "BWU Cohort opportunity", description: "Top participants can get an opportunity to enter the BWU Cohort and begin their entrepreneurship journey.", tier: "merit_based", displayOrder: 6, status: "published", requiresConfirmation: true },
+  { id: "fallback-helpbook", icon: "book", title: "Startup Helpbook", description: "Access E-Cell IIT BHU’s curated guide to starting up.", tier: "included", displayOrder: 7, status: "published", requiresConfirmation: false },
+  { id: "fallback-newsletter", icon: "ticket", title: "Newsletter feature", description: "Top Campus Ambassadors may be featured in E-Cell IIT BHU’s weekly newsletter.", tier: "merit_based", displayOrder: 8, status: "published", requiresConfirmation: true },
+  { id: "fallback-certificate", icon: "certificate", title: "Internship certificate", description: "Receive a certificate of internship verified by E-Cell IIT BHU.", tier: "merit_based", displayOrder: 9, status: "published", requiresConfirmation: true },
+  { id: "fallback-merch", icon: "merch", title: "Sponsor goodies and resources", description: "Get goodies, merchandise and learning resources from sponsors.", tier: "included", displayOrder: 10, status: "published", requiresConfirmation: false },
 ];
+
+const PROGRAM_INFO_FIELDS = [
+  ["duration", "PROGRAM DURATION"],
+  ["hours_per_week", "HOURS PER WEEK"],
+  ["tasks_per_week", "TASKS PER WEEK"],
+  ["eligibility", "ELIGIBILITY"],
+  ["rewards", "REWARDS"],
+  ["contact", "CONTACT"],
+] as const;
+
+function formatMilestoneRange(startDate?: string | null, endDate?: string | null): string {
+  const formatDate = (value?: string | null) => {
+    if (!value) return null;
+    const timestamp = Date.parse(value);
+    if (Number.isNaN(timestamp)) return null;
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }).format(timestamp);
+  };
+
+  const start = formatDate(startDate);
+  const end = formatDate(endDate);
+  if (!start && !end) return "DATES TO BE ANNOUNCED";
+  if (start && end && start !== end) return `${start} — ${end}`;
+  return start ?? end ?? "DATES TO BE ANNOUNCED";
+}
 
 type FaqGroup = { id: string; label: string; questions: [string, string][] };
 
@@ -122,19 +153,27 @@ function BenefitIcon({ name }: { name: string }) {
   </svg>;
 }
 
-function BenefitCards() {
+function BenefitCards({ items }: { items: BenefitCardItem[] }) {
+  const tierLabels: Record<BenefitCardItem["tier"], string> = {
+    included: "INCLUDED",
+    experience: "EXPERIENCE",
+    merit_based: "MERIT-BASED",
+  };
+
   return <ul className="benefit-cards" aria-label="What you can gain from the program">
-    {benefits.map((benefit, index) => <li className="benefit-flip-card" key={benefit.title} tabIndex={0} aria-label={`${benefit.title}: ${benefit.copy}`}>
+    {items.map((benefit, index) => <li className="benefit-flip-card" key={benefit.id} tabIndex={0} aria-label={`${benefit.title}: ${benefit.description}`}>
       <div className="benefit-flip-inner">
         <div className="benefit-card-face benefit-card-front">
           <span className="benefit-card-number">{String(index + 1).padStart(2, "0")}</span>
           <span className="benefit-card-icon"><BenefitIcon name={benefit.icon} /></span>
+          <span className="benefit-tier">{tierLabels[benefit.tier]}</span>
           <h3>{benefit.title}</h3>
         </div>
         <div className="benefit-card-face benefit-card-back" aria-hidden="true">
           <span className="benefit-card-back-mark">✳</span>
+          <span className="benefit-tier">{tierLabels[benefit.tier]}</span>
           <h3>{benefit.title}</h3>
-          <p>{benefit.copy}</p>
+          <p>{benefit.description}</p>
         </div>
       </div>
     </li>)}
@@ -266,6 +305,34 @@ export default function Home() {
     publicContent && publicContent.faqs.length > 0
       ? mergeFaqGroups(faqGroups as FaqGroup[], publicContent.faqs)
       : (faqGroups as FaqGroup[]);
+  const availableBenefits =
+    publicContent && publicContent.benefits.length > 0
+      ? publicContent.benefits
+      : benefits;
+  const visibleBenefits = availableBenefits
+    .filter((benefit) =>
+      benefit.status === "published" &&
+      (benefit.tier !== "merit_based" || !benefit.requiresConfirmation || Boolean(benefit.confirmedAt))
+    )
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+  const programInfo = PROGRAM_INFO_FIELDS.map(([key, label]) => {
+    const item = publicContent?.programInfo?.[key];
+    return {
+      key,
+      label,
+      value: !item || item.status === "placeholder" || !item.value.trim()
+        ? "To be announced"
+        : item.value,
+    };
+  });
+  const visibleMilestones = [...(publicContent?.milestones ?? [])]
+    .filter((milestone) => milestone.status === "published")
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+  const visibleTestimonials = [...(publicContent?.testimonials ?? [])]
+    .filter((testimonial) => testimonial.status === "published" && testimonial.consentStatus === "granted")
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+  const activeAnnouncement =
+    publicContent?.announcements?.find((announcement) => announcement.status === "published") ?? null;
 
   // Keep the active FAQ tab valid when CMS content changes.
   const resolvedFaqGroupId = liveFaqGroups.some((group) => group.id === activeGroup)
@@ -691,6 +758,12 @@ export default function Home() {
         data-launching={!hasEntered ? "true" : "false"}
         inert={!hasEntered}
       >
+      {activeAnnouncement && (
+        <div className="announcement cms-announcement" role="status" aria-live="polite">
+          <span className="live-dot" aria-hidden="true" />
+          <span><strong>{activeAnnouncement.title}</strong>: {activeAnnouncement.body}</span>
+        </div>
+      )}
       <header className="site-header">
         <a className="brand header-brand" href="#top" aria-label="Campus Ambassador Program, E-Cell IIT BHU"><ECellLogo /><span className="brand-divider" aria-hidden="true" /><span className="brand-name">CAMPUS AMBASSADOR PROGRAM<span className="brand-sub">INITIATIVE  /  2026</span></span></a>
         <button className="menu-toggle" aria-label={menuOpen ? "Close navigation" : "Open navigation"} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? "×" : "☰"}</button>
@@ -720,6 +793,14 @@ export default function Home() {
           <h2>What is <em>CAP<span className="h2-mark">?</span></em></h2>
           <div className="program-intro"><p>CAP is a student ambassador program that helps bring entrepreneurship activities to more college campuses. Ambassadors take part in outreach, create content, support events and complete quizzes. Participants can submit their work, receive feedback and track their progress.</p><a className="text-link" href="#journey">HOW THE PROGRAM WORKS <Arrow /></a></div>
         </div>
+        <div className="cms-program-grid" aria-label="Program information">
+          {programInfo.map((item) => (
+            <article className="cms-program-card" key={item.key}>
+              <span>{item.label}</span>
+              <p>{item.value}</p>
+            </article>
+          ))}
+        </div>
       </section>
 
       <section className="journey-section" id="journey">
@@ -745,10 +826,59 @@ export default function Home() {
               })}
             </div>
           </div>
+          {visibleMilestones.length > 0 && (
+            <div className="cms-milestones">
+              <div className="timeline-heading">
+                <span>PROGRAM TIMELINE</span>
+                <span>{visibleMilestones.length} PHASES</span>
+              </div>
+              <div className="cms-milestone-grid">
+                {visibleMilestones.map((milestone, index) => (
+                  <article className="cms-milestone-card" key={milestone.id}>
+                    <span className="cms-milestone-index">{String(index + 1).padStart(2, "0")}</span>
+                    <span className="cms-milestone-phase">{milestone.phase}</span>
+                    <h3>{milestone.label}</h3>
+                    <p>{formatMilestoneRange(milestone.startDate, milestone.endDate)}</p>
+                    {milestone.isPeak && <span className="cms-peak-badge">PEAK WEEK</span>}
+                  </article>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
-      <section className="section benefits-section" id="benefits"><div className="section-kicker"><span>03 / WHAT YOU CAN GAIN</span><span>SKILLS THROUGH PRACTICE</span></div><div className="benefits-title"><p className="overline">A CAMPUS ROLE. PRACTICAL EXPERIENCE.</p><h2>What&apos;s <em>in it</em><br />for you?</h2></div><p className="benefits-intro">Take part in entrepreneurship on your campus and get access to experiences, resources and recognition through CAP.</p><BenefitCards /></section>
+      <section className="section benefits-section" id="benefits">
+        <div className="section-kicker"><span>03 / WHAT YOU CAN GAIN</span><span>SKILLS THROUGH PRACTICE</span></div>
+        <div className="benefits-title"><p className="overline">A CAMPUS ROLE. PRACTICAL EXPERIENCE.</p><h2>What&apos;s <em>in it</em><br />for you?</h2></div>
+        <p className="benefits-intro">Take part in entrepreneurship on your campus and get access to experiences, resources and recognition through CAP.</p>
+        {visibleBenefits.length > 0
+          ? <BenefitCards items={visibleBenefits} />
+          : <p className="cms-empty-note">Confirmed benefits will appear here when available.</p>}
+      </section>
+
+      {visibleTestimonials.length > 0 && (
+        <section className="section cms-testimonials-section" id="testimonials">
+          <div className="section-kicker"><span> / AMBASSADOR EXPERIENCES</span><span>SHARED WITH CONSENT</span></div>
+          <div className="cms-testimonials-heading">
+            <div><p className="overline">FROM THE CAP COMMUNITY</p><h2>Stories from<br /><em>the field.</em></h2></div>
+            <p>Experiences shared by participants who have chosen to be featured.</p>
+          </div>
+          <div className="cms-testimonial-grid">
+            {visibleTestimonials.map((testimonial) => (
+              <article className="cms-testimonial-card" key={testimonial.id}>
+                <span className="cms-testimonial-source">{testimonial.sourceLabel.replace(/_/g, " ")}</span>
+                <blockquote>{testimonial.quote}</blockquote>
+                <div>
+                  <strong>{testimonial.participantName}</strong>
+                  <span>{[testimonial.roleOrCohort, testimonial.college, testimonial.year].filter(Boolean).join(" · ")}</span>
+                  {testimonial.verifiedAchievement && <small>{testimonial.verifiedAchievement}</small>}
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="missions-section" id="missions"><div className="section missions-inner"><div className="section-kicker"><span>04 / PROGRAM TASKS</span><span>WHAT PARTICIPANTS DO</span></div><div className="missions-head"><div><p className="overline">TYPICAL TASK AREAS</p><h2>Ways to <em>take part.</em></h2></div></div><ul className="mission-list">
         <li><button className="mission-flip" type="button" aria-label="Campus outreach. Help students hear about entrepreneurship activities, competitions and events."><span className="mission-flip-inner" aria-hidden="true"><span className="mission-flip-face mission-flip-front"><span className="mission-flip-title">Campus outreach</span></span><span className="mission-flip-face mission-flip-back"><span className="mission-flip-description">Help students hear about entrepreneurship activities, competitions and events.</span></span></span></button></li>

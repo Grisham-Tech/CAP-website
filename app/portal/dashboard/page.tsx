@@ -1,12 +1,36 @@
 "use client";
 
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
-import type { ParticipantTaskView } from "@/lib/repositories/types";
+import { validateAndExtractDriveKey } from "@/lib/admin/validation";
+import type {
+  LeaderboardResult,
+  LeaderboardStateInfo,
+  ParticipantTaskView,
+  QuizDetail,
+} from "@/lib/repositories/types";
 import { isParticipantAccepted, type Participant } from "@/lib/admin/types";
 import { areMissionsReleased, MISSIONS_RELEASE_LABEL } from "@/lib/missions-release";
+import type { ParticipantScoreBreakdown } from "@/lib/leaderboard/types";
+
+type QuizResult = {
+  completed: true;
+  score: number;
+  maxQuizPoints: number;
+  correctCount?: number;
+  totalQuestions?: number;
+  submittedAt: string;
+};
+
+type ActiveQuiz = {
+  taskId: string;
+  quiz: QuizDetail;
+  startedAt: string;
+  expiresAt: number;
+  answers: Record<string, number[]>;
+};
 
 const formatIST = (dateString?: string | null) => {
   if (!dateString) return "N/A";
@@ -20,12 +44,21 @@ const formatIST = (dateString?: string | null) => {
   }).format(new Date(dateString));
 };
 
-function isValidDriveUrl(url: string): boolean {
-  if (!url) return false;
-  return /drive\.google\.com\/(file\/d\/|open\?id=|folderview\?id=|drive\/folders\/)/i.test(url.trim());
+function formatDeadlineCountdown(deadline: string, now: number | null): string {
+  if (now === null) return "Checking deadline…";
+  const deadlineAt = Date.parse(deadline);
+  if (Number.isNaN(deadlineAt)) return "Deadline unavailable";
+  const remainingMinutes = Math.ceil((deadlineAt - now) / 60_000);
+  if (remainingMinutes <= 0) return "Deadline passed";
+
+  const days = Math.floor(remainingMinutes / 1440);
+  const hours = Math.floor((remainingMinutes % 1440) / 60);
+  const minutes = remainingMinutes % 60;
+  return `Due in ${days}d ${hours}h ${minutes}m`;
 }
 
-function resolveTier(rank: number | null, totalParticipants: number = 312): "legend" | "avenger" | "defender" | "recruit" {
+function resolveTier(rank: number | null, totalParticipants: number | null): "legend" | "avenger" | "defender" | "recruit" | null {
+  if (totalParticipants === null || totalParticipants <= 0) return null;
   if (!rank || rank <= 0) return "recruit";
   const pct = (rank / totalParticipants) * 100;
   if (pct <= 5) return "legend";
@@ -34,15 +67,37 @@ function resolveTier(rank: number | null, totalParticipants: number = 312): "leg
   return "recruit";
 }
 
+function formatQuizTime(milliseconds: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
 export default function StudentDashboardPage() {
   const router = useRouter();
 
   const [participant, setParticipant] = useState<Participant | null>(null);
   const [tasks, setTasks] = useState<ParticipantTaskView[]>([]);
   const [missionsReleased, setMissionsReleased] = useState(false);
+  const [scoreBreakdown, setScoreBreakdown] = useState<ParticipantScoreBreakdown | null>(null);
+  const [scoreBreakdownError, setScoreBreakdownError] = useState<string | null>(null);
+  const [leaderboardState, setLeaderboardState] = useState<LeaderboardStateInfo | null>(null);
+  const [activeParticipantCount, setActiveParticipantCount] = useState<number | null>(null);
+  const [leaderboardError, setLeaderboardError] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
+  const [editingProofTaskId, setEditingProofTaskId] = useState<string | null>(null);
+  const [quizLoadingTaskId, setQuizLoadingTaskId] = useState<string | null>(null);
+  const [quizSubmittingTaskId, setQuizSubmittingTaskId] = useState<string | null>(null);
+  const [activeQuiz, setActiveQuiz] = useState<ActiveQuiz | null>(null);
+  const [quizNow, setQuizNow] = useState<number | null>(null);
+  const [quizErrors, setQuizErrors] = useState<Record<string, string>>({});
+  const [quizResults, setQuizResults] = useState<Record<string, QuizResult>>({});
+  const [hasWarnedAboutQuiz, setHasWarnedAboutQuiz] = useState(false);
   const [activeTab, setActiveTab] = useState<"all" | "action" | "review" | "completed">("all");
+  const quizSubmissionInProgress = useRef(false);
 
   // Form states per task: { [taskId]: { driveLink: string, notes: string, error?: string, success?: string } }
   const [formInputs, setFormInputs] = useState<Record<string, { driveLink: string; notes: string; error?: string; success?: string }>>({});
@@ -77,6 +132,30 @@ export default function StudentDashboardPage() {
         setMissionsReleased(released);
         setTasks(released && Array.isArray(tasksData.tasks) ? tasksData.tasks : []);
       }
+
+      const [breakdownResult, leaderboardResult] = await Promise.allSettled([
+        fetch(`/api/participant/breakdown?participantId=${encodeURIComponent(meData.participant.id)}`).then(async (response) => {
+          if (!response.ok) throw new Error("Score breakdown request failed.");
+          return await response.json() as ParticipantScoreBreakdown;
+        }),
+        fetch("/api/leaderboard").then(async (response) => {
+          if (!response.ok) throw new Error("Leaderboard request failed.");
+          return await response.json() as LeaderboardResult;
+        }),
+      ]);
+
+      if (breakdownResult.status === "fulfilled") {
+        setScoreBreakdown(breakdownResult.value);
+      } else {
+        setScoreBreakdownError("Score breakdown is unavailable. Refresh to try again.");
+      }
+
+      if (leaderboardResult.status === "fulfilled") {
+        setLeaderboardState(leaderboardResult.value.state);
+        setActiveParticipantCount(leaderboardResult.value.totalParticipants);
+      } else {
+        setLeaderboardError("Active participant count is unavailable.");
+      }
     } catch {
       router.replace("/portal/login");
     } finally {
@@ -87,6 +166,21 @@ export default function StudentDashboardPage() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const updateTime = () => setCurrentTime(Date.now());
+    updateTime();
+    const intervalId = window.setInterval(updateTime, 60_000);
+    return () => window.clearInterval(intervalId);
+  }, []);
+
+  useEffect(() => {
+    if (!activeQuiz) return;
+    const updateTime = () => setQuizNow(Date.now());
+    updateTime();
+    const intervalId = window.setInterval(updateTime, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [activeQuiz]);
 
   const handleLogout = async () => {
     try {
@@ -107,24 +201,149 @@ export default function StudentDashboardPage() {
     }));
   };
 
+  const handleStartQuiz = async (taskId: string) => {
+    if (!hasWarnedAboutQuiz) {
+      const confirmed = window.confirm(
+        "This quiz allows one attempt and has a timer. Once started, the timer cannot be paused. Start the quiz now?",
+      );
+      if (!confirmed) return;
+      setHasWarnedAboutQuiz(true);
+    }
+
+    setQuizLoadingTaskId(taskId);
+    setQuizErrors((previous) => ({ ...previous, [taskId]: "" }));
+    try {
+      const response = await fetch(`/api/participant/quizzes/${encodeURIComponent(taskId)}`, {
+        cache: "no-store",
+      });
+      const body = await response.json();
+      if (!response.ok) {
+        throw new Error(body.error?.message || "Unable to start this quiz.");
+      }
+
+      const quiz = body.quiz as QuizDetail | undefined;
+      const startedAt = typeof body.startedAt === "string" ? body.startedAt : "";
+      const expiresAt = typeof body.expiresAt === "string" ? Date.parse(body.expiresAt) : Number.NaN;
+      if (
+        !quiz ||
+        !Array.isArray(quiz.questions) ||
+        !Number.isFinite(quiz.durationMinutes) ||
+        quiz.durationMinutes <= 0 ||
+        !startedAt ||
+        Number.isNaN(Date.parse(startedAt)) ||
+        !Number.isFinite(expiresAt)
+      ) {
+        throw new Error("The quiz response is incomplete. Please contact the program team.");
+      }
+
+      setActiveQuiz({
+        taskId,
+        quiz,
+        startedAt,
+        expiresAt,
+        answers: Object.fromEntries(quiz.questions.map((question) => [question.id, []])),
+      });
+    } catch (error) {
+      setQuizErrors((previous) => ({
+        ...previous,
+        [taskId]: error instanceof Error ? error.message : "Unable to start this quiz.",
+      }));
+    } finally {
+      setQuizLoadingTaskId(null);
+    }
+  };
+
+  const handleQuizAnswerChange = (questionId: string, optionIndex: number, checked: boolean) => {
+    setActiveQuiz((previous) => {
+      if (!previous) return previous;
+      const selected = previous.answers[questionId] ?? [];
+      const nextSelected = checked
+        ? [...new Set([...selected, optionIndex])]
+        : selected.filter((index) => index !== optionIndex);
+      return {
+        ...previous,
+        answers: {
+          ...previous.answers,
+          [questionId]: nextSelected.sort((left, right) => left - right),
+        },
+      };
+    });
+  };
+
+  const handleSubmitQuiz = useCallback(async (quizSession: ActiveQuiz) => {
+    if (quizSubmissionInProgress.current || !participant) return;
+    quizSubmissionInProgress.current = true;
+    setQuizSubmittingTaskId(quizSession.taskId);
+    setQuizErrors((previous) => ({ ...previous, [quizSession.taskId]: "" }));
+
+    try {
+      const response = await fetch(
+        `/api/participant/quizzes/${encodeURIComponent(quizSession.taskId)}/submit`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            participantId: participant.id,
+            answers: quizSession.answers,
+            startedAt: quizSession.startedAt,
+          }),
+        },
+      );
+      const body = await response.json();
+      if (!response.ok) {
+        throw new Error(body.error?.message || "Quiz submission failed.");
+      }
+
+      const result: QuizResult = {
+        completed: true,
+        score: body.score,
+        maxQuizPoints: body.maxPoints,
+        correctCount: body.correctCount,
+        totalQuestions: body.totalQuestions,
+        submittedAt: new Date().toISOString(),
+      };
+      setQuizResults((previous) => ({ ...previous, [quizSession.taskId]: result }));
+      setActiveQuiz(null);
+      await loadData();
+    } catch (error) {
+      setQuizErrors((previous) => ({
+        ...previous,
+        [quizSession.taskId]: error instanceof Error ? error.message : "Quiz submission failed.",
+      }));
+    } finally {
+      quizSubmissionInProgress.current = false;
+      setQuizSubmittingTaskId(null);
+    }
+  }, [loadData, participant]);
+
+  useEffect(() => {
+    if (activeQuiz && quizNow !== null && quizNow >= activeQuiz.expiresAt) {
+      void handleSubmitQuiz(activeQuiz);
+    }
+  }, [activeQuiz, handleSubmitQuiz, quizNow]);
+
   const handleSubmitProof = async (taskView: ParticipantTaskView) => {
     const input = formInputs[taskView.task.id] || { driveLink: "", notes: "" };
     const link = input.driveLink.trim();
+    const isPreDeadlineEdit =
+      editingProofTaskId === taskView.task.id &&
+      taskView.submission?.status === "pending_review";
 
     if (!link) {
       setFormInputs((prev) => ({
         ...prev,
-        [taskView.task.id]: { ...input, error: "Please enter a valid Google Drive link." },
+        [taskView.task.id]: { ...input, error: "Please enter a valid HTTPS Google Drive, Docs, or Photos link." },
       }));
       return;
     }
 
-    if (!isValidDriveUrl(link)) {
+    const driveValidation = validateAndExtractDriveKey(link);
+    if (!driveValidation.isValid) {
       setFormInputs((prev) => ({
         ...prev,
         [taskView.task.id]: {
           ...input,
-          error: "Invalid link format. Must be a valid public Google Drive URL (file or folder).",
+          error: driveValidation.error ?? "Enter a valid HTTPS Google Drive, Docs, or Photos link.",
         },
       }));
       return;
@@ -133,8 +352,10 @@ export default function StudentDashboardPage() {
     setSubmittingTaskId(taskView.task.id);
 
     try {
-      if (taskView.submission && taskView.submission.status === "needs_changes") {
-        // Resubmission flow
+      if (
+        taskView.submission &&
+        (taskView.submission.status === "needs_changes" || isPreDeadlineEdit)
+      ) {
         const res = await fetch(`/api/submissions/${taskView.submission.id}/resubmit`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -157,7 +378,9 @@ export default function StudentDashboardPage() {
           [taskView.task.id]: {
             driveLink: "",
             notes: "",
-            success: `Resubmission v${body.versionNo} successful! Your changes are now under review.`,
+            success: isPreDeadlineEdit
+              ? "Proof link updated successfully. Your submission remains under review."
+              : `Resubmission v${body.versionNo} successful! Your changes are now under review.`,
           },
         }));
       } else {
@@ -188,6 +411,8 @@ export default function StudentDashboardPage() {
           },
         }));
       }
+
+      if (isPreDeadlineEdit) setEditingProofTaskId(null);
 
       // Reload tasks & metrics
       await loadData();
@@ -220,9 +445,12 @@ export default function StudentDashboardPage() {
     });
   }, [tasks, activeTab]);
 
-  const tier = useMemo(() => {
-    return resolveTier(participant?.rank ?? null);
-  }, [participant]);
+  const displayRank = scoreBreakdown?.rank ?? participant?.rank ?? null;
+  const displayPoints = scoreBreakdown?.totalPoints ?? participant?.totalPoints ?? 0;
+  const tier = useMemo(
+    () => resolveTier(displayRank, activeParticipantCount),
+    [displayRank, activeParticipantCount],
+  );
 
   if (loading || !participant) {
     return (
@@ -273,12 +501,23 @@ export default function StudentDashboardPage() {
 
       {/* Main Container */}
       <main className={styles.mainContent}>
+        {scoreBreakdown?.isLeaderboardFrozen && (
+          <div className={styles.leaderboardFrozenBanner} role="status">
+            <strong>Leaderboard frozen</strong>
+            <span>
+              {leaderboardState?.frozenAt
+                ? `Leaderboard frozen on ${formatIST(leaderboardState.frozenAt)} IST. Your displayed rank and points reflect the frozen results.`
+                : "Your displayed rank and points reflect the frozen results."}
+            </span>
+          </div>
+        )}
+
         {/* Hero Stats Grid */}
         <section className={styles.statsGrid}>
           <div className={styles.statCard}>
             <span className={styles.statLabel}>Total Points</span>
             <span className={styles.statValue} style={{ color: "#e5ca7e" }}>
-              {participant.totalPoints}
+              {displayPoints}
             </span>
             <span className={styles.statMeta}>Cumulative score across all approved missions</span>
           </div>
@@ -286,7 +525,7 @@ export default function StudentDashboardPage() {
           <div className={styles.statCard}>
             <span className={styles.statLabel}>Leaderboard Rank</span>
             <span className={styles.statValue}>
-              {participant.rank ? `#${participant.rank}` : "Unranked"}
+              {displayRank ? `#${displayRank}` : "Unranked"}
             </span>
             <span className={styles.statMeta}>Standard competition ranking (ties share rank)</span>
           </div>
@@ -294,22 +533,28 @@ export default function StudentDashboardPage() {
           <div className={styles.statCard}>
             <span className={styles.statLabel}>Ambassador Tier</span>
             <div style={{ marginTop: 6 }}>
-              <span
-                className={`${styles.tierBadge} ${
-                  tier === "legend"
-                    ? styles.tierLegend
-                    : tier === "avenger"
-                    ? styles.tierAvenger
-                    : tier === "defender"
-                    ? styles.tierDefender
-                    : styles.tierRecruit
-                }`}
-              >
-                ✦ {tier.toUpperCase()}
-              </span>
+              {tier ? (
+                <span
+                  className={`${styles.tierBadge} ${
+                    tier === "legend"
+                      ? styles.tierLegend
+                      : tier === "avenger"
+                      ? styles.tierAvenger
+                      : tier === "defender"
+                      ? styles.tierDefender
+                      : styles.tierRecruit
+                  }`}
+                >
+                  ✦ {tier.toUpperCase()}
+                </span>
+              ) : (
+                <span className={styles.statValue}>—</span>
+              )}
             </div>
             <span className={styles.statMeta} style={{ marginTop: 6 }}>
-              {tier === "legend"
+              {!tier
+                ? leaderboardError || "Active participant count unavailable"
+                : tier === "legend"
                 ? "Top 5% Tier Elite"
                 : tier === "avenger"
                 ? "Top 20% Competitive"
@@ -341,6 +586,56 @@ export default function StudentDashboardPage() {
             )}
           </div>
         </section>
+
+        {scoreBreakdownError && (
+          <p className={styles.scoreBreakdownError} role="alert">{scoreBreakdownError}</p>
+        )}
+        {scoreBreakdown && (
+          <section className={styles.scoreBreakdownSection} aria-labelledby="score-breakdown-heading">
+            <div className={styles.scoreBreakdownHeading}>
+              <div>
+                <h2 id="score-breakdown-heading">My Score Breakdown</h2>
+                <p>Task points, late penalties, and reviewer feedback.</p>
+              </div>
+              <strong>{scoreBreakdown.totalPoints} total points</strong>
+            </div>
+            {scoreBreakdown.tasks.length > 0 ? (
+              <div className={styles.scoreBreakdownTableWrap}>
+                <table className={styles.scoreBreakdownTable}>
+                  <thead>
+                    <tr>
+                      <th scope="col">Task</th>
+                      <th scope="col">Max</th>
+                      <th scope="col">Awarded</th>
+                      <th scope="col">Late by</th>
+                      <th scope="col">Penalty</th>
+                      <th scope="col">Final</th>
+                      <th scope="col">Status / Feedback</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {scoreBreakdown.tasks.map((task) => (
+                      <tr key={task.taskId}>
+                        <th scope="row">{task.taskTitle}</th>
+                        <td>{task.maxPoints}</td>
+                        <td>{task.pointsAwarded ?? "—"}</td>
+                        <td>{task.lateDays > 0 ? `${task.lateDays}d` : "—"}</td>
+                        <td><span title={task.penaltyReason}>{task.penaltyCalculation}</span></td>
+                        <td>{task.finalPoints}</td>
+                        <td>
+                          <strong>{task.reviewStatus.replace(/_/g, " ")}</strong>
+                          {task.feedback && <small>{task.feedback}</small>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className={styles.statMeta}>Your task score details will appear here after missions are assigned.</p>
+            )}
+          </section>
+        )}
 
         {/* Missions Section */}
         <section style={{ display: "flex", flexDirection: "column", gap: 20 }}>
@@ -406,12 +701,33 @@ export default function StudentDashboardPage() {
                 const sub = t.submission;
                 const input = formInputs[t.task.id] || { driveLink: "", notes: "" };
                 const isSubmitting = submittingTaskId === t.task.id;
+                const quizAttempt = quizResults[t.task.id] ?? t.quizAttempt;
+                const activeQuizForTask = activeQuiz?.taskId === t.task.id ? activeQuiz : null;
+                const deadline = sub?.effectiveDeadline || t.task.deadline;
 
                 const status = sub?.status || "missing";
                 const isApproved = status === "approved";
                 const isNeedsChanges = status === "needs_changes";
                 const isRejected = status === "rejected";
                 const isPending = status === "pending_review";
+                const deadlineAt = Date.parse(deadline);
+                const canEditExistingProof =
+                  isPending &&
+                  Boolean(sub?.driveLink) &&
+                  currentTime !== null &&
+                  !Number.isNaN(deadlineAt) &&
+                  currentTime <= deadlineAt;
+                const isEditingExistingProof =
+                  editingProofTaskId === t.task.id && canEditExistingProof;
+                const canSubmitProof =
+                  t.canSubmit ||
+                  t.canResubmit ||
+                  isEditingExistingProof ||
+                  (t.task.type === "both" &&
+                    !sub?.driveLink &&
+                    !t.timing.isLocked &&
+                    !isApproved &&
+                    !isRejected);
 
                 return (
                   <div key={t.task.id} className={styles.missionCard}>
@@ -434,12 +750,20 @@ export default function StudentDashboardPage() {
                           >
                             {t.task.type === "proof_link" ? "Proof Link" : t.task.type === "quiz" ? "Auto-scored Quiz" : "Hybrid Task"}
                           </span>
+                          <span className={t.task.isMandatory === false ? styles.optionalTaskBadge : styles.mandatoryTaskBadge}>
+                            {t.task.isMandatory === false ? "Optional" : "Mandatory"}
+                          </span>
                           <span style={{ fontSize: 13, color: "#9ca3af" }}>Max: <strong>{t.task.maxPoints} pts</strong></span>
                         </div>
 
+                        {t.task.description && (
+                          <p className={styles.missionDescription}>{t.task.description}</p>
+                        )}
+
                         <div className={styles.missionMetaRow}>
                           <span className={styles.metaItem}>
-                            📅 Deadline: <strong style={{ color: "#d1d5db" }}>{formatIST(sub?.effectiveDeadline || t.task.deadline)}</strong>
+                            📅 Deadline (IST): <strong style={{ color: "#d1d5db" }}>{formatIST(deadline)}</strong>
+                            <span className={styles.deadlineCountdown}>{formatDeadlineCountdown(deadline, currentTime)}</span>
                           </span>
                           <span>•</span>
                           <span className={styles.metaItem}>
@@ -475,6 +799,96 @@ export default function StudentDashboardPage() {
                         )}
                       </div>
                     </div>
+
+                    {t.task.type !== "proof_link" && (
+                      <section className={styles.quizStep} aria-label="Quiz task">
+                        <div className={styles.quizStepHeading}>
+                          <strong>Step 1: Complete the Quiz</strong>
+                          {quizAttempt?.completed && <span className={styles.quizCompletedBadge}>Completed</span>}
+                        </div>
+                        {quizAttempt?.completed ? (
+                          <div className={styles.quizResult} role="status">
+                            <strong>Score: {quizAttempt.score} / {quizAttempt.maxQuizPoints} pts</strong>
+                            {typeof quizAttempt.correctCount === "number" && typeof quizAttempt.totalQuestions === "number"
+                              ? <span>Correct: {quizAttempt.correctCount} / {quizAttempt.totalQuestions}</span>
+                              : <span>Quiz submitted. Correct-answer summary is not available.</span>}
+                            <small>Submitted {formatIST(quizAttempt.submittedAt)} IST</small>
+                          </div>
+                        ) : (
+                          <>
+                            <p className={styles.quizStepDescription}>
+                              Complete the in-site, timed quiz. Your selections are saved as one attempt.
+                            </p>
+                            {quizErrors[t.task.id] && (
+                              <p className={styles.quizError} role="alert">{quizErrors[t.task.id]}</p>
+                            )}
+                            {activeQuizForTask ? (
+                              <div className={styles.quizRunner}>
+                                <div className={styles.quizRunnerHeader}>
+                                  <div>
+                                    <h4>{activeQuizForTask.quiz.title}</h4>
+                                    {activeQuizForTask.quiz.description && <p>{activeQuizForTask.quiz.description}</p>}
+                                  </div>
+                                  <div className={styles.quizTimer} role="timer" aria-live="off">
+                                    Time left: {formatQuizTime(activeQuizForTask.expiresAt - (quizNow ?? Date.now()))}
+                                  </div>
+                                </div>
+                                <p className={styles.quizInstructions}>
+                                  Select every correct option for each question. The quiz submits automatically when the timer ends.
+                                </p>
+                                {activeQuizForTask.quiz.questions.map((question, questionIndex) => (
+                                  <fieldset className={styles.quizQuestion} key={question.id}>
+                                    <legend>
+                                      <span>Question {questionIndex + 1}</span>
+                                      <strong>{question.points} pts</strong>
+                                    </legend>
+                                    <p>{question.question}</p>
+                                    <div className={styles.quizOptions}>
+                                      {question.options.map((option, optionIndex) => (
+                                        <label key={`${question.id}-${optionIndex}`}>
+                                          <input
+                                            type="checkbox"
+                                            checked={(activeQuizForTask.answers[question.id] ?? []).includes(optionIndex)}
+                                            onChange={(event) => handleQuizAnswerChange(question.id, optionIndex, event.target.checked)}
+                                            disabled={quizSubmittingTaskId === t.task.id}
+                                          />
+                                          <span>{option}</span>
+                                        </label>
+                                      ))}
+                                    </div>
+                                  </fieldset>
+                                ))}
+                                <button
+                                  type="button"
+                                  className={styles.buttonPrimary}
+                                  onClick={() => void handleSubmitQuiz(activeQuizForTask)}
+                                  disabled={quizSubmittingTaskId === t.task.id}
+                                >
+                                  {quizSubmittingTaskId === t.task.id ? "Submitting Quiz..." : "Submit Quiz"}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className={styles.buttonPrimary}
+                                onClick={() => void handleStartQuiz(t.task.id)}
+                                disabled={
+                                  quizLoadingTaskId === t.task.id ||
+                                  t.timing.isLocked ||
+                                  (activeQuiz !== null && activeQuiz.taskId !== t.task.id)
+                                }
+                              >
+                                {quizLoadingTaskId === t.task.id
+                                  ? "Loading Quiz..."
+                                  : t.timing.isLocked
+                                  ? "Quiz cutoff passed"
+                                  : "Start Quiz"}
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </section>
+                    )}
 
                     {/* Needs Changes Alert Box */}
                     {isNeedsChanges && (
@@ -529,28 +943,72 @@ export default function StudentDashboardPage() {
                     {isPending && (
                       <div className={styles.infoBanner}>
                         Your submission (version {sub?.versionNo}) is in the reviewer queue. You will receive points and feedback once evaluated.
+                        {input.success && <p className={styles.successBanner} role="status">{input.success}</p>}
                         {sub?.driveLink && (
                           <div style={{ marginTop: 6, fontSize: 12 }}>
                             Proof link: <a href={sub.driveLink} target="_blank" rel="noopener noreferrer" style={{ color: "#93c5fd", textDecoration: "underline" }}>{sub.driveLink}</a>
                           </div>
                         )}
+                        {canEditExistingProof && (
+                          <button
+                            type="button"
+                            className={styles.buttonSecondary}
+                            onClick={() => {
+                              setFormInputs((previous) => ({
+                                ...previous,
+                                [t.task.id]: {
+                                  driveLink: sub?.driveLink ?? "",
+                                  notes: sub?.notes ?? "",
+                                },
+                              }));
+                              setEditingProofTaskId(t.task.id);
+                            }}
+                            style={{ marginTop: 10, width: "auto" }}
+                          >
+                            Edit proof before deadline
+                          </button>
+                        )}
                       </div>
                     )}
 
+                    {t.task.type === "both" && (
+                      <section className={styles.quizStep} aria-label="Proof link task">
+                        <div className={styles.quizStepHeading}>
+                          <strong>Step 2: Submit Google Drive Proof</strong>
+                          {sub?.driveLink && <span className={styles.quizCompletedBadge}>Proof submitted</span>}
+                        </div>
+                        <p className={styles.quizStepDescription}>
+                          Submit the proof link independently of the quiz. Completing either step does not block the other.
+                        </p>
+                      </section>
+                    )}
+
                     {/* Submission / Resubmission Form */}
-                    {(t.canSubmit || t.canResubmit) && (
+                    {canSubmitProof && (
                       <div className={styles.submitForm}>
                         <div className={styles.submitFormTitle}>
-                          <span>{t.canResubmit ? `Resubmit Proof (Version ${(sub?.versionNo || 1) + 1})` : "Submit Mission Proof"}</span>
-                          <span style={{ fontSize: 11, color: "#9ca3af", fontWeight: 400 }}>Public Google Drive Link required</span>
+                          <span>
+                            {isEditingExistingProof
+                              ? "Update Proof Before Deadline"
+                              : t.canResubmit
+                              ? `Resubmit Proof (Version ${(sub?.versionNo || 1) + 1})`
+                              : t.task.type === "both"
+                              ? "Step 2: Submit Proof Link"
+                              : "Submit Mission Proof"}
+                          </span>
+                          <span style={{ fontSize: 11, color: "#9ca3af", fontWeight: 400 }}>Public Drive, Docs, or Photos link required</span>
                         </div>
 
                         {input.error && <div className={styles.errorBanner}>{input.error}</div>}
                         {input.success && <div className={styles.successBanner}>{input.success}</div>}
 
+                        <div className={styles.proofSharingNotice} role="note">
+                          Set sharing to &ldquo;Anyone with the link can view&rdquo;. Private links are rejected.
+                        </div>
+
                         <div className={styles.formGroup}>
                           <label className={styles.label} htmlFor={`link-${t.task.id}`}>
-                            Google Drive Proof Link *
+                            Google Drive, Docs, or Photos Proof Link *
                           </label>
                           <input
                             id={`link-${t.task.id}`}
@@ -587,6 +1045,12 @@ export default function StudentDashboardPage() {
                           )}
                         </div>
 
+                        {isEditingExistingProof && (
+                          <p className={styles.quizStepDescription}>
+                            Updating your proof before the deadline does not reset your original submission time or late-penalty calculation.
+                          </p>
+                        )}
+
                         <button
                           type="button"
                           className={styles.buttonPrimary}
@@ -595,11 +1059,26 @@ export default function StudentDashboardPage() {
                           style={{ alignSelf: "flex-start", width: "auto", minWidth: 180 }}
                         >
                           {isSubmitting
-                            ? "Submitting Proof..."
+                            ? isEditingExistingProof
+                              ? "Updating Proof..."
+                              : "Submitting Proof..."
                             : t.canResubmit
                             ? `Submit Version ${(sub?.versionNo || 1) + 1} →`
+                            : isEditingExistingProof
+                            ? "Save Updated Proof →"
                             : "Submit Proof Link →"}
                         </button>
+                        {isEditingExistingProof && (
+                          <button
+                            type="button"
+                            className={styles.buttonSecondary}
+                            onClick={() => setEditingProofTaskId(null)}
+                            disabled={isSubmitting}
+                            style={{ alignSelf: "flex-start", width: "auto" }}
+                          >
+                            Cancel edit
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

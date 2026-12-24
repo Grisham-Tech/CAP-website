@@ -12,6 +12,7 @@ import { POST as adjustmentPost } from "../../app/api/admin/score-adjustments/ro
 import { POST as freezePost } from "../../app/api/admin/leaderboard/freeze/route";
 import { POST as publishPost } from "../../app/api/admin/leaderboard/publish/route";
 import { POST as sessionPost } from "../../app/api/admin/session/route";
+import { GET as breakdownGet } from "../../app/api/participant/breakdown/route";
 import { createSignedSessionToken, createParticipantSessionToken } from "../../lib/admin/session";
 import { getRepository, setRepository } from "../../lib/repositories";
 import nextConfig from "../../next.config";
@@ -36,6 +37,29 @@ describe("Strict Security, Headers & Zod Validation Test Suite", () => {
     await repo.seed?.();
     adminToken = createSignedSessionToken(superAdmin);
     participantToken = createParticipantSessionToken({ participantId });
+  });
+
+  describe("Participant score breakdown authorization", () => {
+    it("rejects unauthenticated requests", async () => {
+      const request = new Request(
+        `${origin}/api/participant/breakdown?participantId=${encodeURIComponent(participantId)}`
+      );
+
+      const response = await breakdownGet(request);
+      assert.equal(response.status, 401);
+    });
+
+    it("prevents a participant from reading another participant's breakdown", async () => {
+      const request = new Request(
+        `${origin}/api/participant/breakdown?participantId=CAP-0002`,
+        { headers: { authorization: `Bearer ${participantToken}` } }
+      );
+
+      const response = await breakdownGet(request);
+      assert.equal(response.status, 403);
+      const body = await response.json();
+      assert.equal(body.error.code, "FORBIDDEN");
+    });
   });
 
   describe("1. Strict CSRF & Origin Enforcement", () => {

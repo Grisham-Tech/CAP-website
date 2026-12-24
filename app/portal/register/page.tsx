@@ -15,14 +15,18 @@ function RegisterContent() {
     name: "",
     email: "",
     college: "",
+    city: "",
     rollNumber: "",
     branch: "",
     year: "",
     phone: "",
+    instagram: "",
+    linkedin: "",
   });
 
   // When email comes from Google OAuth it is locked (read-only)
   const [emailLocked, setEmailLocked] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -68,13 +72,21 @@ function RegisterContent() {
     const name = formData.name.trim();
     const email = formData.email.trim().toLowerCase();
     const college = formData.college.trim();
+    const city = formData.city.trim();
     const rollNumber = formData.rollNumber.trim() ? formData.rollNumber.trim().toUpperCase() : null;
     const branch = formData.branch.trim();
     const year = formData.year.trim();
     const phone = formData.phone.trim();
+    const instagram = formData.instagram.trim();
+    const linkedin = formData.linkedin.trim();
 
-    if (!name || !email || !college || !branch || !year || !phone) {
+    if (!name || !email || !college || !city || !branch || !year || !phone) {
       setError("Please fill in all required fields.");
+      return;
+    }
+
+    if (!termsAccepted) {
+      setError("Please accept the Terms & Privacy Notice to continue.");
       return;
     }
 
@@ -83,6 +95,10 @@ function RegisterContent() {
       setError("Please enter a valid contact phone number with at least 10 digits.");
       return;
     }
+
+    const socialHandles: Record<string, string> = {};
+    if (instagram) socialHandles.instagram = instagram;
+    if (linkedin) socialHandles.linkedin = linkedin;
 
     setLoading(true);
     try {
@@ -93,10 +109,13 @@ function RegisterContent() {
           name,
           email,
           college,
+          city,
           rollNumber,
           branch,
           year,
           phone,
+          socialHandles,
+          termsAccepted,
         }),
       });
 
@@ -197,6 +216,23 @@ function RegisterContent() {
               />
             </div>
             <div className={styles.formGroup}>
+              <label className={styles.label} htmlFor="city">City *</label>
+              <input
+                id="city"
+                type="text"
+                className={styles.input}
+                placeholder="e.g. Varanasi"
+                value={formData.city}
+                onChange={set("city")}
+                disabled={loading}
+                required
+              />
+            </div>
+          </div>
+
+          {/* Row 3: Roll Number + Branch */}
+          <div className={styles.formRow}>
+            <div className={styles.formGroup}>
               <label className={styles.label} htmlFor="rollNumber">Roll Number / Student ID</label>
               <input
                 id="rollNumber"
@@ -208,10 +244,6 @@ function RegisterContent() {
                 disabled={loading}
               />
             </div>
-          </div>
-
-          {/* Row 3: Branch + Year */}
-          <div className={styles.formRow}>
             <div className={styles.formGroup}>
               <label className={styles.label} htmlFor="branch">Department / Branch *</label>
               <input
@@ -225,6 +257,10 @@ function RegisterContent() {
                 required
               />
             </div>
+          </div>
+
+          {/* Row 4: Year + Phone */}
+          <div className={styles.formRow}>
             <div className={styles.formGroup}>
               <label className={styles.label} htmlFor="year">Year of Study *</label>
               <select
@@ -241,22 +277,58 @@ function RegisterContent() {
                 ))}
               </select>
             </div>
+            <div className={styles.formGroup}>
+              <label className={styles.label} htmlFor="phone">Contact Phone *</label>
+              <input
+                id="phone"
+                type="tel"
+                className={styles.input}
+                placeholder="e.g. +91 98765 43210 (10 digits)"
+                value={formData.phone}
+                onChange={set("phone")}
+                disabled={loading}
+                required
+              />
+            </div>
           </div>
 
-          {/* Row 4: Phone */}
-          <div className={styles.formGroup}>
-            <label className={styles.label} htmlFor="phone">Contact Phone *</label>
+          <div className={styles.formRow}>
+            <div className={styles.formGroup}>
+              <label className={styles.label} htmlFor="instagram">Instagram Handle (Optional)</label>
+              <input
+                id="instagram"
+                type="text"
+                className={styles.input}
+                placeholder="@yourhandle"
+                value={formData.instagram}
+                onChange={set("instagram")}
+                disabled={loading}
+              />
+            </div>
+            <div className={styles.formGroup}>
+              <label className={styles.label} htmlFor="linkedin">LinkedIn Profile (Optional)</label>
+              <input
+                id="linkedin"
+                type="url"
+                className={styles.input}
+                placeholder="https://linkedin.com/in/yourprofile"
+                value={formData.linkedin}
+                onChange={set("linkedin")}
+                disabled={loading}
+              />
+            </div>
+          </div>
+
+          <label className={styles.registrationConsent}>
             <input
-              id="phone"
-              type="tel"
-              className={styles.input}
-              placeholder="e.g. +91 98765 43210 (10 digits)"
-              value={formData.phone}
-              onChange={set("phone")}
+              type="checkbox"
+              checked={termsAccepted}
+              onChange={(event) => setTermsAccepted(event.target.checked)}
               disabled={loading}
               required
             />
-          </div>
+            <span>I have read and agree to the CAP Terms &amp; Privacy Notice.</span>
+          </label>
 
           <button
             type="submit"

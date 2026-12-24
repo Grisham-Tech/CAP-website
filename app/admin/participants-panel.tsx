@@ -22,6 +22,10 @@ type ParticipantForm = {
   city: string;
   rollNumber: string;
   status: string;
+  instagram: string;
+  linkedin: string;
+  twitter: string;
+  github: string;
 };
 
 const emptyForm: ParticipantForm = {
@@ -34,7 +38,20 @@ const emptyForm: ParticipantForm = {
   city: "",
   rollNumber: "",
   status: "Active" as string,
+  instagram: "",
+  linkedin: "",
+  twitter: "",
+  github: "",
 };
+
+function buildSocialHandles(form: ParticipantForm): Record<string, string> | undefined {
+  const handles: Record<string, string> = {};
+  if (form.instagram.trim()) handles.instagram = form.instagram.trim();
+  if (form.linkedin.trim()) handles.linkedin = form.linkedin.trim();
+  if (form.twitter.trim()) handles.twitter = form.twitter.trim();
+  if (form.github.trim()) handles.github = form.github.trim();
+  return Object.keys(handles).length > 0 ? handles : undefined;
+}
 
 export default function ParticipantsPanel({ canManage }: Props) {
   const [data, setData] = useState<ListParticipantsResult | null>(null);
@@ -44,13 +61,26 @@ export default function ParticipantsPanel({ canManage }: Props) {
 
   const [search, setSearch] = useState("");
   const [college, setCollege] = useState("");
+  const [branch, setBranch] = useState("");
   const [status, setStatus] = useState("");
   const [year, setYear] = useState("");
+  const [rankMin, setRankMin] = useState("");
+  const [rankMax, setRankMax] = useState("");
+  const [tasksCompletedFilter, setTasksCompletedFilter] = useState("");
+  const [lateCountFilter, setLateCountFilter] = useState("");
   const [sortField, setSortField] = useState("rank");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [page, setPage] = useState(1);
   const pageSize = 25;
+
+  const [undoState, setUndoState] = useState<{
+    id: string;
+    name: string;
+    field: "status" | "year" | "college" | "branch";
+    previousValue: string | null;
+    nextValue: string;
+  } | null>(null);
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<ParticipantDetail | null>(null);
@@ -70,8 +100,13 @@ export default function ParticipantsPanel({ canManage }: Props) {
       const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
       if (search.trim()) params.set("search", search.trim());
       if (college) params.set("college", college);
+      if (branch) params.set("branch", branch);
       if (status) params.set("status", status);
       if (year) params.set("year", year);
+      if (rankMin.trim()) params.set("rankMin", rankMin.trim());
+      if (rankMax.trim()) params.set("rankMax", rankMax.trim());
+      if (tasksCompletedFilter.trim()) params.set("tasksCompleted", tasksCompletedFilter.trim());
+      if (lateCountFilter.trim()) params.set("lateCount", lateCountFilter.trim());
       if (sortField) params.set("sortField", sortField);
       params.set("sortOrder", sortOrder);
       if (includeDeleted) params.set("includeDeleted", "true");
@@ -83,7 +118,7 @@ export default function ParticipantsPanel({ canManage }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [page, search, college, status, year, sortField, sortOrder, includeDeleted]);
+  }, [page, search, college, branch, status, year, rankMin, rankMax, tasksCompletedFilter, lateCountFilter, sortField, sortOrder, includeDeleted]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), search ? 250 : 0);
@@ -126,9 +161,58 @@ export default function ParticipantsPanel({ canManage }: Props) {
       city: participant.city ?? "",
       rollNumber: participant.rollNumber,
       status: participant.status,
+      instagram: participant.socialHandles?.instagram ?? "",
+      linkedin: participant.socialHandles?.linkedin ?? "",
+      twitter: participant.socialHandles?.twitter ?? "",
+      github: participant.socialHandles?.github ?? "",
     });
     setEditing(participant);
     setCreating(false);
+  };
+
+  const quickUpdateField = async (
+    participant: ParticipantDetail,
+    field: "status" | "year" | "college" | "branch",
+    nextValue: string
+  ) => {
+    const previousValue =
+      field === "status"
+        ? participant.status
+        : field === "college"
+        ? participant.college
+        : field === "branch"
+        ? participant.branch ?? null
+        : participant.year ?? null;
+    if ((previousValue ?? "") === nextValue) return;
+    if (field === "college" && !nextValue) return;
+    setError(null);
+    try {
+      const payloadValue = field === "year" || field === "branch" ? nextValue || null : nextValue;
+      await request(`/api/admin/participants/${participant.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ [field]: payloadValue }),
+      });
+      setUndoState({ id: participant.id, name: participant.name, field, previousValue, nextValue });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Quick edit failed.");
+    }
+  };
+
+  const undoQuickEdit = async () => {
+    if (!undoState) return;
+    setError(null);
+    try {
+      await request(`/api/admin/participants/${undoState.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ [undoState.field]: undoState.previousValue }),
+      });
+      setNotice(`Undid ${undoState.field} change for ${undoState.name}.`);
+      setUndoState(null);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Undo failed.");
+    }
   };
 
   const closeModal = () => {
@@ -142,6 +226,7 @@ export default function ParticipantsPanel({ canManage }: Props) {
     setError(null);
     try {
       if (creating) {
+        const socialHandles = buildSocialHandles(form);
         await request("/api/admin/participants", {
           method: "POST",
           body: JSON.stringify({
@@ -153,11 +238,13 @@ export default function ParticipantsPanel({ canManage }: Props) {
             year: form.year || undefined,
             city: form.city || undefined,
             rollNumber: form.rollNumber,
+            socialHandles,
             termsAccepted: true,
           }),
         });
         setNotice(`Added ${form.name}.`);
       } else if (editing) {
+        const socialHandles = buildSocialHandles(form) ?? null;
         await request(`/api/admin/participants/${editing.id}`, {
           method: "PATCH",
           body: JSON.stringify({
@@ -169,6 +256,7 @@ export default function ParticipantsPanel({ canManage }: Props) {
             city: form.city || null,
             rollNumber: form.rollNumber,
             status: form.status,
+            socialHandles,
           }),
         });
         setNotice(`Updated ${form.name}.`);
@@ -225,7 +313,15 @@ export default function ParticipantsPanel({ canManage }: Props) {
     const params = new URLSearchParams();
     if (search.trim()) params.set("search", search.trim());
     if (college) params.set("college", college);
+    if (branch) params.set("branch", branch);
     if (status) params.set("status", status);
+    if (year) params.set("year", year);
+    if (rankMin.trim()) params.set("rankMin", rankMin.trim());
+    if (rankMax.trim()) params.set("rankMax", rankMax.trim());
+    if (tasksCompletedFilter.trim()) params.set("tasksCompleted", tasksCompletedFilter.trim());
+    if (lateCountFilter.trim()) params.set("lateCount", lateCountFilter.trim());
+    if (sortField) params.set("sortField", sortField);
+    params.set("sortOrder", sortOrder);
     window.open(`/api/admin/participants/export?${params.toString()}`, "_blank");
   };
 
@@ -262,6 +358,10 @@ export default function ParticipantsPanel({ canManage }: Props) {
         city: cityIdx >= 0 ? row[cityIdx]?.trim() ?? "" : "",
         rollNumber: rollIdx >= 0 ? row[rollIdx]?.trim() ?? "" : "",
         status: "Active",
+        instagram: "",
+        linkedin: "",
+        twitter: "",
+        github: "",
       }));
 
       setImportRows(parsed);
@@ -366,6 +466,21 @@ export default function ParticipantsPanel({ canManage }: Props) {
           </select>
           <select
             className={styles.select}
+            value={branch}
+            onChange={(event) => {
+              setBranch(event.target.value);
+              resetView();
+            }}
+          >
+            <option value="">All branches</option>
+            {data?.filters.branches.map((item) => (
+              <option key={item} value={item}>
+                {item}
+              </option>
+            ))}
+          </select>
+          <select
+            className={styles.select}
             value={year}
             onChange={(event) => {
               setYear(event.target.value);
@@ -379,6 +494,54 @@ export default function ParticipantsPanel({ canManage }: Props) {
               </option>
             ))}
           </select>
+          <input
+            type="number"
+            min={1}
+            className={styles.input}
+            style={{ width: 92 }}
+            placeholder="Rank min"
+            value={rankMin}
+            onChange={(e) => {
+              setRankMin(e.target.value);
+              resetView();
+            }}
+          />
+          <input
+            type="number"
+            min={1}
+            className={styles.input}
+            style={{ width: 92 }}
+            placeholder="Rank max"
+            value={rankMax}
+            onChange={(e) => {
+              setRankMax(e.target.value);
+              resetView();
+            }}
+          />
+          <input
+            type="number"
+            min={0}
+            className={styles.input}
+            style={{ width: 100 }}
+            placeholder="Tasks done"
+            value={tasksCompletedFilter}
+            onChange={(e) => {
+              setTasksCompletedFilter(e.target.value);
+              resetView();
+            }}
+          />
+          <input
+            type="number"
+            min={0}
+            className={styles.input}
+            style={{ width: 90 }}
+            placeholder="Late count"
+            value={lateCountFilter}
+            onChange={(e) => {
+              setLateCountFilter(e.target.value);
+              resetView();
+            }}
+          />
           <select
             className={styles.select}
             value={sortField}
@@ -435,15 +598,35 @@ export default function ParticipantsPanel({ canManage }: Props) {
 
         {error && <div className={styles.error} style={{ margin: "12px 17px" }}>{error}</div>}
         {notice && <div className={styles.notice} style={{ margin: "12px 17px" }}>{notice}</div>}
+        {undoState && (
+          <div
+            className={styles.notice}
+            style={{ margin: "12px 17px", display: "flex", justifyContent: "space-between", alignItems: "center" }}
+          >
+            <span>
+              Saved <strong>{undoState.field}</strong> = <strong>{undoState.nextValue || "—"}</strong> for {undoState.name}.
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => void undoQuickEdit()}>
+                Undo
+              </button>
+              <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => setUndoState(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className={styles.tableWrap}>
           <table className={styles.table}>
             <thead>
               <tr>
                 {canManage && <th style={{ width: 30 }} />}
+                <th>Rank</th>
                 <th>ID</th>
                 <th>Participant</th>
                 <th>College</th>
+                <th>Branch</th>
                 <th>Year</th>
                 <th>Status</th>
                 <th>Points</th>
@@ -455,13 +638,13 @@ export default function ParticipantsPanel({ canManage }: Props) {
             <tbody>
               {loading ? (
                 <tr>
-                  <td className={styles.tableEmpty} colSpan={canManage ? 10 : 9}>
+                  <td className={styles.tableEmpty} colSpan={canManage ? 12 : 11}>
                     Loading participants…
                   </td>
                 </tr>
               ) : !data || data.participants.length === 0 ? (
                 <tr>
-                  <td className={styles.tableEmpty} colSpan={canManage ? 10 : 9}>
+                  <td className={styles.tableEmpty} colSpan={canManage ? 12 : 11}>
                     No participants match these filters.
                   </td>
                 </tr>
@@ -478,16 +661,83 @@ export default function ParticipantsPanel({ canManage }: Props) {
                         />
                       </td>
                     )}
+                    <td><strong>{participant.rank ? `#${participant.rank}` : "—"}</strong></td>
                     <td>{participant.id}</td>
                     <td>
                       <strong>{participant.name}</strong>
                       <small>{participant.email}</small>
                       <small>{participant.rollNumber}</small>
                     </td>
-                    <td>{participant.college}</td>
-                    <td>{participant.year ?? "—"}</td>
                     <td>
-                      <span className={`${styles.badge} ${statusBadge(participant.status)}`}>{participant.status}</span>
+                      {canManage ? (
+                        <input
+                          key={`${participant.id}-college-${participant.college}`}
+                          className={styles.input}
+                          style={{ width: 140, padding: "3px 6px", fontSize: 12 }}
+                          defaultValue={participant.college}
+                          onBlur={(e) => {
+                            const nextVal = e.target.value.trim();
+                            if (!nextVal || participant.college === nextVal) return;
+                            void quickUpdateField(participant, "college", nextVal);
+                          }}
+                          aria-label={`Quick edit college for ${participant.name}`}
+                        />
+                      ) : (
+                        participant.college
+                      )}
+                    </td>
+                    <td>
+                      {canManage ? (
+                        <input
+                          key={`${participant.id}-branch-${participant.branch ?? ""}`}
+                          className={styles.input}
+                          style={{ width: 120, padding: "3px 6px", fontSize: 12 }}
+                          defaultValue={participant.branch ?? ""}
+                          onBlur={(e) => {
+                            const nextVal = e.target.value.trim();
+                            if ((participant.branch ?? "") === nextVal) return;
+                            void quickUpdateField(participant, "branch", nextVal);
+                          }}
+                          aria-label={`Quick edit branch for ${participant.name}`}
+                        />
+                      ) : (
+                        participant.branch ?? "—"
+                      )}
+                    </td>
+                    <td>
+                      {canManage ? (
+                        <input
+                          key={`${participant.id}-${participant.year ?? ""}`}
+                          className={styles.input}
+                          style={{ width: 88, padding: "3px 6px", fontSize: 12 }}
+                          defaultValue={participant.year ?? ""}
+                          onBlur={(e) => {
+                            const nextVal = e.target.value.trim();
+                            if ((participant.year ?? "") === nextVal) return;
+                            void quickUpdateField(participant, "year", nextVal);
+                          }}
+                          aria-label={`Quick edit year for ${participant.name}`}
+                        />
+                      ) : (
+                        participant.year ?? "—"
+                      )}
+                    </td>
+                    <td>
+                      {canManage && !participant.deletedAt ? (
+                        <select
+                          className={styles.select}
+                          style={{ padding: "3px 6px", fontSize: 11 }}
+                          value={participant.status}
+                          onChange={(e) => void quickUpdateField(participant, "status", e.target.value)}
+                          aria-label={`Quick edit status for ${participant.name}`}
+                        >
+                          {STATUSES.map((s) => (
+                            <option key={s} value={s}>{s}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className={`${styles.badge} ${statusBadge(participant.status)}`}>{participant.status}</span>
+                      )}
                       {participant.deletedAt && <small style={{ color: "#b7524c" }}>deleted</small>}
                     </td>
                     <td>{participant.totalPoints}</td>
@@ -600,6 +850,22 @@ export default function ParticipantsPanel({ canManage }: Props) {
                 <div className={styles.field}>
                   <label>Roll number</label>
                   <input className={styles.input} value={form.rollNumber} onChange={(e) => setForm({ ...form, rollNumber: e.target.value })} />
+                </div>
+                <div className={styles.field}>
+                  <label>Instagram handle</label>
+                  <input className={styles.input} placeholder="@handle" value={form.instagram} onChange={(e) => setForm({ ...form, instagram: e.target.value })} />
+                </div>
+                <div className={styles.field}>
+                  <label>LinkedIn URL / handle</label>
+                  <input className={styles.input} placeholder="linkedin.com/in/..." value={form.linkedin} onChange={(e) => setForm({ ...form, linkedin: e.target.value })} />
+                </div>
+                <div className={styles.field}>
+                  <label>Twitter / X handle</label>
+                  <input className={styles.input} placeholder="@handle" value={form.twitter} onChange={(e) => setForm({ ...form, twitter: e.target.value })} />
+                </div>
+                <div className={styles.field}>
+                  <label>GitHub handle</label>
+                  <input className={styles.input} placeholder="username" value={form.github} onChange={(e) => setForm({ ...form, github: e.target.value })} />
                 </div>
                 {!creating && (
                   <div className={styles.field}>

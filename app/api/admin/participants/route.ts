@@ -26,6 +26,8 @@ export async function GET(request: Request) {
       branch: searchParams.get("branch") ?? undefined,
       year: searchParams.get("year") ?? undefined,
       status: searchParams.get("status") ?? undefined,
+      rankMin: toOptionalNumber(searchParams.get("rankMin")),
+      rankMax: toOptionalNumber(searchParams.get("rankMax")),
       tasksCompleted: toOptionalNumber(searchParams.get("tasksCompleted")),
       lateCount: toOptionalNumber(searchParams.get("lateCount")),
       page: Number(searchParams.get("page") ?? 1),

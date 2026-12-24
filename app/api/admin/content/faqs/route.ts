@@ -2,7 +2,7 @@
  * GET  /api/admin/content/faqs  — list all FAQs (any status)
  * POST /api/admin/content/faqs  — create a new FAQ (PRD 6.2 H)
  */
-import { requireCapability } from "@/lib/admin/auth";
+import { assertCmsDraftOrManage, requireCapability } from "@/lib/admin/auth";
 import { getRepository } from "@/lib/repositories";
 import { parseStrict, cmsFaqSchema } from "@/lib/admin/schemas";
 import { jsonError, ensureDynamicConnection, readBody } from "@/lib/admin/http";
@@ -23,9 +23,10 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   await ensureDynamicConnection();
   try {
-    const user = await requireCapability("content.manage", request);
+    const user = await requireCapability("content.draft", request);
     const body = await readBody(request);
     const data = parseStrict(cmsFaqSchema, body);
+    assertCmsDraftOrManage(user, data.status);
     const repo = getRepository();
     const faq = await repo.saveFaq(data, user);
     return Response.json({ faq }, { status: 201 });

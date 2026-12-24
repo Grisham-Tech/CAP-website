@@ -31,11 +31,13 @@ function runExtensionTests(
 ) {
   describe(`Repository Extensions: ${name}`, () => {
     let repo: SubmissionsRepository;
+    let pglite: PGlite | undefined;
     let cleanupFn: (() => Promise<void>) | undefined;
 
     it("setup", async () => {
       const init = await factory();
       repo = init.repo;
+      pglite = init.pglite;
       cleanupFn = init.cleanup;
     });
 
@@ -260,9 +262,19 @@ function runExtensionTests(
     });
 
     it("refuses to delete a quiz that already has participant responses", async () => {
+      const task = await repo.createTask(
+        {
+          title: "Attempted Quiz Task",
+          type: "quiz",
+          maxPoints: 5,
+          deadline: new Date(Date.now() + 60 * 60 * 1000),
+          state: "Live",
+        },
+        superAdmin
+      );
       const quiz = await repo.saveQuiz(
         {
-          taskId: "task-workshop",
+          taskId: task.id,
           title: "Attempted Quiz",
           questions: [
             {
@@ -270,18 +282,18 @@ function runExtensionTests(
               question: "Can this quiz be deleted after an attempt?",
               options: ["Yes", "No"],
               points: 5,
-              correctOptionIndex: 1,
+              correctOptionIndices: [1],
             },
           ],
         },
         superAdmin
       );
 
+      await repo.startQuiz(task.id, "CAP-0001");
       await repo.submitQuiz({
-        taskId: "task-workshop",
+        taskId: task.id,
         participantId: "CAP-0001",
-        answers: { q1: 1 },
-        startedAt: new Date().toISOString(),
+        answers: { q1: [1] },
       });
 
       await assert.rejects(() => repo.deleteQuiz(quiz.id, superAdmin), /cannot be deleted/i);
@@ -384,7 +396,10 @@ function runExtensionTests(
       );
 
       const started = await repo.startQuiz(task.id, "CAP-0002");
-      assert.equal(started.questions[0].correctOptionIndex, undefined, "the answer key must stay hidden");
+      assert.equal(started.questions[0].correctOptionIndex, undefined, "the legacy answer key must stay hidden");
+      assert.equal(started.questions[0].correctOptionIndices, undefined, "the multi-correct answer key must stay hidden");
+      assert.ok(started.startedAt, "startQuiz must persist and return startedAt");
+      assert.ok(started.expiresAt, "startQuiz must return expiresAt");
 
       await repo.updateTask(task.id, { state: "Draft" }, superAdmin);
       await assert.rejects(() => repo.startQuiz(task.id, "CAP-0003"), /not open/i);
@@ -401,13 +416,19 @@ function runExtensionTests(
         { deadline: new Date(Date.now() + 60 * 60 * 1000) },
         superAdmin
       );
-      assert.ok(await repo.startQuiz(task.id, "CAP-0002"));
-      await repo.submitQuiz({
+      const restarted = await repo.startQuiz(task.id, "CAP-0002");
+      assert.equal(restarted.startedAt, started.startedAt, "re-fetching startQuiz must preserve original startedAt");
+      const result = await repo.submitQuiz({
         taskId: task.id,
         participantId: "CAP-0002",
-        answers: { q1: 0 },
-        startedAt: new Date().toISOString(),
+        answers: { q1: [0] },
       });
+      assert.equal(result.score, 10);
+      assert.equal(result.maxPoints, 10);
+      assert.equal(result.correctCount, 1);
+      assert.equal(result.totalQuestions, 1);
+      assert.ok(result.submission?.quizSummary, "admin SubmissionDetail must include quizSummary");
+      assert.equal(result.submission?.quizSummary?.correctCount, 1);
       await assert.rejects(() => repo.startQuiz(task.id, "CAP-0002"), /already/i);
     });
 
@@ -556,6 +577,476 @@ function runExtensionTests(
       assert.ok(!visibleIds.includes(draft.id), "draft tasks must not be visible");
       assert.ok(!visibleIds.includes(scheduled.id), "unreleased scheduled tasks must not be visible");
       assert.ok(visibleIds.includes("task-poster"), "live tasks must remain visible");
+    });
+
+    it("scores multi-correct quizzes with exact-set matching and enforces timer expiry", async () => {
+      const task = await repo.createTask(
+        {
+          title: "Multi-Correct Quiz",
+          type: "quiz",
+          maxPoints: 20,
+          deadline: new Date(Date.now() + 2 * 60 * 60 * 1000),
+          state: "Live",
+        },
+        superAdmin
+      );
+      await repo.saveQuiz(
+        {
+          taskId: task.id,
+          title: "Exact-Set Quiz",
+          durationMinutes: 5,
+          questions: [
+            {
+              id: "mq1",
+              question: "Select A and C",
+              options: ["A", "B", "C"],
+              points: 10,
+              correctOptionIndices: [0, 2],
+            },
+            {
+              id: "mq2",
+              question: "Select B",
+              options: ["A", "B", "C"],
+              points: 10,
+              correctOptionIndices: [1],
+            },
+          ],
+        },
+        superAdmin
+      );
+
+      // Unordered exact match earns full points on mq1; extra wrong option on mq2 earns 0.
+      await repo.startQuiz(task.id, "CAP-0001");
+      const scored = await repo.submitQuiz({
+        taskId: task.id,
+        participantId: "CAP-0001",
+        answers: { mq1: [2, 0], mq2: [0, 1] },
+      });
+      assert.equal(scored.score, 10);
+      assert.equal(scored.maxPoints, 20);
+      assert.equal(scored.correctCount, 1);
+      assert.equal(scored.totalQuestions, 2);
+
+      // Partial match earns 0.
+      await repo.startQuiz(task.id, "CAP-0002");
+      const partial = await repo.submitQuiz({
+        taskId: task.id,
+        participantId: "CAP-0002",
+        answers: { mq1: [0], mq2: [1] },
+      });
+      assert.equal(partial.score, 10);
+      assert.equal(partial.correctCount, 1);
+
+      // Submitting directly without calling startQuiz must be rejected (no client startedAt bypass).
+      await assert.rejects(
+        () =>
+          repo.submitQuiz({
+            taskId: task.id,
+            participantId: "CAP-0003",
+            answers: { mq1: [0, 2], mq2: [1] },
+            startedAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+          }),
+        /not started/i
+      );
+
+      // Server-side timer expiry enforced when the draft startedAt is past duration + buffer.
+      await repo.startQuiz(task.id, "CAP-0003");
+      if (pglite) {
+        await pglite.query(
+          `UPDATE cap.quiz_responses SET started_at = $1 WHERE task_id = $2 AND participant_id = $3`,
+          [new Date(Date.now() - 10 * 60_000).toISOString(), task.id, "CAP-0003"]
+        );
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const draft = (repo as any).quizResponses.find(
+          (r: { taskId: string; participantId: string }) =>
+            r.taskId === task.id && r.participantId === "CAP-0003"
+        );
+        if (draft) draft.startedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+      }
+      await assert.rejects(
+        () =>
+          repo.submitQuiz({
+            taskId: task.id,
+            participantId: "CAP-0003",
+            answers: { mq1: [0, 2], mq2: [1] },
+          }),
+        /expired/i
+      );
+    });
+
+    it("supports hybrid both tasks without overwriting quiz or proof scores", async () => {
+      const task = await repo.createTask(
+        {
+          title: "Hybrid Mission",
+          description: "Complete quiz and upload Drive photo proof",
+          type: "both",
+          maxPoints: 100,
+          deadline: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
+          state: "Live",
+          isMandatory: true,
+        },
+        superAdmin
+      );
+      await repo.saveQuiz(
+        {
+          taskId: task.id,
+          title: "Hybrid Quiz Part",
+          durationMinutes: 15,
+          questions: [
+            {
+              id: "hq1",
+              question: "Pick A and B",
+              options: ["A", "B", "C"],
+              points: 40,
+              correctOptionIndices: [0, 1],
+            },
+          ],
+        },
+        superAdmin
+      );
+
+      // Step 1: Quiz first — must NOT create a fake approved submission row.
+      await repo.startQuiz(task.id, "CAP-0001");
+      const quizRes = await repo.submitQuiz({
+        taskId: task.id,
+        participantId: "CAP-0001",
+        answers: { hq1: [0, 1] },
+      });
+      assert.equal(quizRes.score, 40);
+      assert.equal(quizRes.submission, null, "hybrid quiz submit must wait for Drive proof");
+
+      // Participant dashboard sees both quizAttempt and canSubmit=true for Drive proof.
+      const viewsBeforeProof = await repo.getParticipantTasks("CAP-0001");
+      const hybridView = viewsBeforeProof.find((v) => v.task.id === task.id);
+      assert.ok(hybridView);
+      assert.equal(hybridView.task.description, "Complete quiz and upload Drive photo proof");
+      assert.equal(hybridView.task.isMandatory, true);
+      assert.equal(hybridView.quizAttempt?.completed, true);
+      assert.equal(hybridView.quizAttempt?.score, 40);
+      assert.equal(hybridView.canSubmit, true, "completing quiz must not lock out Drive proof");
+
+      // Synthetic missing row in admin still surfaces quizSummary.
+      const missingDetail = await repo.getById(`missing:${task.id}:CAP-0001`, superAdmin);
+      assert.equal(missingDetail.quizSummary?.score, 40);
+      assert.equal(missingDetail.quizSummary?.correctCount, 1);
+
+      // Step 2: Drive proof submitted — proofMax must be 100 - 40 = 60.
+      const proofSub = await repo.submit({
+        taskId: task.id,
+        participantId: "CAP-0001",
+        driveLink: "https://drive.google.com/file/d/hybridProofFileId12345/view",
+      });
+      assert.equal(proofSub.rowStatus, "pending_review");
+      assert.equal(proofSub.task.maxPoints, 60, "proofMax must equal task.maxPoints - quizMax");
+      assert.equal(proofSub.quizSummary?.score, 40);
+
+      // Pre-deadline update allowed on pending_review submission.
+      const viewsPending = await repo.getParticipantTasks("CAP-0001");
+      assert.equal(
+        viewsPending.find((v) => v.task.id === task.id)?.canResubmit,
+        true,
+        "pre-deadline edit should be allowed on pending_review proof"
+      );
+      const editedSub = await repo.resubmit({
+        submissionId: proofSub.id!,
+        participantId: "CAP-0001",
+        driveLink: "https://drive.google.com/file/d/hybridProofUpdated67890/view",
+        expectedRev: proofSub.rev!,
+      });
+      assert.equal(editedSub.versionNo, 2);
+      assert.equal(editedSub.rowStatus, "pending_review");
+
+      // Rejecting proof points above proofMax (60).
+      await assert.rejects(
+        () =>
+          repo.decide(
+            {
+              id: editedSub.id!,
+              decision: "approved",
+              pointsAwarded: 70,
+              versionNo: editedSub.versionNo!,
+              expectedRev: editedSub.rev!,
+              requestId: `req-too-high-${Date.now()}`,
+            },
+            superAdmin
+          ),
+        /0 to 60/
+      );
+
+      // Approve proof for 50 pts -> finalPoints = 40 (quiz) + 50 (proof) = 90.
+      const approved = await repo.decide(
+        {
+          id: editedSub.id!,
+          decision: "approved",
+          pointsAwarded: 50,
+          versionNo: editedSub.versionNo!,
+          expectedRev: editedSub.rev!,
+          requestId: `req-hybrid-approve-${Date.now()}`,
+        },
+        superAdmin
+      );
+      assert.equal(approved.finalPoints, 90);
+      assert.equal(approved.quizSummary?.score, 40);
+
+      // Reverse order: proof first, quiz second.
+      const p2Proof = await repo.submit({
+        taskId: task.id,
+        participantId: "CAP-0002",
+        driveLink: "https://drive.google.com/file/d/hybridProofReverse12345/view",
+      });
+      const p2Approved = await repo.decide(
+        {
+          id: p2Proof.id!,
+          decision: "approved",
+          pointsAwarded: 45,
+          versionNo: p2Proof.versionNo!,
+          expectedRev: p2Proof.rev!,
+          requestId: `req-hybrid-rev-${Date.now()}`,
+        },
+        superAdmin
+      );
+      assert.equal(p2Approved.finalPoints, 45);
+      await repo.startQuiz(task.id, "CAP-0002");
+      const p2Quiz = await repo.submitQuiz({
+        taskId: task.id,
+        participantId: "CAP-0002",
+        answers: { hq1: [0, 1] },
+      });
+      assert.equal(p2Quiz.submission?.finalPoints, 85, "quiz submitted after approved proof must combine totals");
+    });
+
+    it("honors assignedTo targeting and keeps submitted Closed tasks visible", async () => {
+      const deadline = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const userTargeted = await repo.createTask(
+        {
+          title: "Targeted User Task",
+          maxPoints: 10,
+          deadline,
+          state: "Live",
+          assignedTo: "users:CAP-0001",
+        },
+        superAdmin
+      );
+      const closedUnsubmitted = await repo.createTask(
+        { title: "Closed Unsubmitted Task", maxPoints: 10, deadline, state: "Closed" },
+        superAdmin
+      );
+      const closedSubmitted = await repo.createTask(
+        { title: "Closed Submitted Task", maxPoints: 10, deadline, state: "Live" },
+        superAdmin
+      );
+      await repo.submit({
+        taskId: closedSubmitted.id,
+        participantId: "CAP-0001",
+        driveLink: "https://drive.google.com/file/d/closedSubProof12345/view",
+      });
+      await repo.updateTask(closedSubmitted.id, { state: "Closed" }, superAdmin);
+
+      const p1Ids = (await repo.getParticipantTasks("CAP-0001")).map((v) => v.task.id);
+      const p2Ids = (await repo.getParticipantTasks("CAP-0002")).map((v) => v.task.id);
+
+      assert.ok(p1Ids.includes(userTargeted.id), "targeted user must see task");
+      assert.ok(!p2Ids.includes(userTargeted.id), "non-targeted user must not see task");
+      assert.ok(!p1Ids.includes(closedUnsubmitted.id), "unsubmitted closed task must be hidden");
+      assert.ok(p1Ids.includes(closedSubmitted.id), "submitted closed task must stay visible");
+      assert.ok(!p2Ids.includes(closedSubmitted.id), "other user must not see closed task they did not submit");
+    });
+
+    it("enforces testimonial consent guard and auto-hides on withdrawal", async () => {
+      await assert.rejects(
+        () =>
+          repo.saveTestimonial(
+            {
+              participantName: "Test User",
+              sourceLabel: "pilot",
+              quote: "Great program experience!",
+              consentStatus: "withdrawn",
+              status: "published",
+            },
+            superAdmin
+          ),
+        /consent/i
+      );
+
+      const created = await repo.saveTestimonial(
+        {
+          participantName: "Consent User",
+          sourceLabel: "alumni",
+          quote: "Loved the mentorship and missions.",
+          consentStatus: "granted",
+          status: "published",
+        },
+        superAdmin
+      );
+      assert.equal(created.status, "published");
+      assert.ok(created.consentRecordedAt);
+
+      const withdrawn = await repo.saveTestimonial(
+        { id: created.id, consentStatus: "withdrawn", status: "published" },
+        superAdmin
+      );
+      assert.equal(
+        withdrawn.status,
+        "hidden",
+        "withdrawing consent must take precedence over stale published status and auto-hide"
+      );
+    });
+
+    it("blocks proof submission for non-Live or unassigned tasks, rejects grace-window edits, and serializes concurrent quiz submits", async () => {
+      const future = new Date(Date.now() + 2 * 60 * 60 * 1000);
+      const draftTask = await repo.createTask(
+        { title: "Draft Proof Task", type: "proof_link", maxPoints: 20, deadline: future, state: "Draft" },
+        superAdmin
+      );
+      await assert.rejects(
+        () =>
+          repo.submit({
+            taskId: draftTask.id,
+            participantId: "CAP-0001",
+            driveLink: "https://drive.google.com/file/d/draftTaskProof12345/view",
+          }),
+        /not open/i
+      );
+
+      const targeted = await repo.createTask(
+        {
+          title: "Assigned Proof Task",
+          type: "proof_link",
+          maxPoints: 20,
+          deadline: future,
+          state: "Live",
+          assignedTo: "users:CAP-0001",
+        },
+        superAdmin
+      );
+      await assert.rejects(
+        () =>
+          repo.submit({
+            taskId: targeted.id,
+            participantId: "CAP-0002",
+            driveLink: "https://drive.google.com/file/d/unassignedProof12345/view",
+          }),
+        /not assigned/i
+      );
+
+      // Submit while Live, then move deadline 10 min into the past (still inside 60m grace).
+      const sub = await repo.submit({
+        taskId: targeted.id,
+        participantId: "CAP-0001",
+        driveLink: "https://drive.google.com/file/d/inDeadlineProof12345/view",
+      });
+      await repo.updateTask(
+        targeted.id,
+        { deadline: new Date(Date.now() - 10 * 60 * 1000), graceMinutes: 60 },
+        superAdmin
+      );
+      const viewInGrace = (await repo.getParticipantTasks("CAP-0001")).find(
+        (v) => v.task.id === targeted.id
+      );
+      assert.equal(viewInGrace?.canResubmit, false, "pending edit must close at deadline, not grace");
+      await assert.rejects(
+        () =>
+          repo.resubmit({
+            submissionId: sub.id!,
+            participantId: "CAP-0001",
+            driveLink: "https://drive.google.com/file/d/graceEditProof67890/view",
+            expectedRev: sub.rev!,
+          }),
+        /deadline has passed/i
+      );
+
+      // Concurrent submitQuiz calls must produce exactly one success and one ALREADY_SUBMITTED.
+      const quizTask = await repo.createTask(
+        { title: "Race Quiz", type: "quiz", maxPoints: 10, deadline: future, state: "Live" },
+        superAdmin
+      );
+      await repo.saveQuiz(
+        {
+          taskId: quizTask.id,
+          title: "Race Quiz",
+          durationMinutes: 15,
+          questions: [
+            { id: "rq1", question: "Pick A", options: ["A", "B"], points: 10, correctOptionIndices: [0] },
+          ],
+        },
+        superAdmin
+      );
+      await repo.startQuiz(quizTask.id, "CAP-0001");
+      const raceResults = await Promise.allSettled([
+        repo.submitQuiz({ taskId: quizTask.id, participantId: "CAP-0001", answers: { rq1: [0] } }),
+        repo.submitQuiz({ taskId: quizTask.id, participantId: "CAP-0001", answers: { rq1: [0] } }),
+      ]);
+      const fulfilled = raceResults.filter((r) => r.status === "fulfilled").length;
+      const rejected = raceResults.filter((r) => r.status === "rejected").length;
+      assert.equal(fulfilled, 1, "exactly one concurrent quiz submission may succeed");
+      assert.equal(rejected, 1, "second concurrent quiz submission must fail");
+    });
+
+    it("lists extensions, filters task reports, scopes audit logs, and runs retroactive preview/apply", async () => {
+      const pastDeadline = new Date(Date.now() - 30 * 60 * 60 * 1000);
+      const task = await repo.createTask(
+        {
+          title: "Retroactive Test Task",
+          type: "proof_link",
+          maxPoints: 100,
+          deadline: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
+          penaltyRate: 10,
+          penaltyCap: 50,
+          graceMinutes: 60,
+          cutoffDays: 5,
+          state: "Live",
+        },
+        superAdmin
+      );
+
+      const sub = await repo.submit({
+        taskId: task.id,
+        participantId: "CAP-0001",
+        driveLink: "https://drive.google.com/file/d/retroProofFile12345/view",
+      });
+
+      const ext = await repo.grantExtension(
+        {
+          taskId: task.id,
+          participantId: "CAP-0002",
+          newDeadline: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000),
+          reason: "Exam week extension",
+        },
+        superAdmin
+      );
+      if (repo.listExtensions) {
+        const list = await repo.listExtensions(task.id);
+        assert.ok(list.some((e) => e.id === ext.extensionId));
+      }
+
+      const lateReport = await repo.getTaskReport(task.id, { status: "pending_review" });
+      assert.ok(lateReport.participants.some((r) => r.id === sub.id));
+
+      if (repo.previewRetroactiveTaskUpdate && repo.applyRetroactiveTaskUpdate) {
+        const preview = await repo.previewRetroactiveTaskUpdate(task.id, {
+          deadline: pastDeadline.toISOString(),
+        });
+        assert.equal(preview.affectedCount, 1);
+
+        const applied = await repo.applyRetroactiveTaskUpdate(
+          task.id,
+          { deadline: pastDeadline.toISOString() },
+          "Adjusted deadline after schedule correction",
+          superAdmin
+        );
+        assert.equal(applied.applied, true);
+      }
+
+      const listAuditLogs = repo.listAuditLogs?.bind(repo);
+      if (listAuditLogs) {
+        const superLogs = await listAuditLogs({}, superAdmin);
+        assert.ok(Array.isArray(superLogs.logs));
+        await assert.rejects(
+          () => listAuditLogs({}, { id: "admin-v", name: "Viewer", role: "viewer", email: "v@cap" }),
+          /cannot access audit logs/i
+        );
+      }
     });
 
     it("cleanup", async () => {

@@ -2,7 +2,7 @@
  * PATCH  /api/admin/content/faqs/[id]  — update a FAQ
  * DELETE /api/admin/content/faqs/[id]  — delete a FAQ (PRD 6.2 H)
  */
-import { requireCapability } from "@/lib/admin/auth";
+import { assertCmsDraftOrManage, requireCapability } from "@/lib/admin/auth";
 import { getRepository } from "@/lib/repositories";
 import { parseStrict, cmsFaqSchema } from "@/lib/admin/schemas";
 import { jsonError, ensureDynamicConnection, readBody } from "@/lib/admin/http";
@@ -13,12 +13,16 @@ export async function PATCH(
 ) {
   await ensureDynamicConnection();
   try {
-    const user = await requireCapability("content.manage", request);
+    const user = await requireCapability("content.draft", request);
     const { id } = await params;
     const body = await readBody(request);
     const data = parseStrict(cmsFaqSchema.partial(), body);
+    assertCmsDraftOrManage(user, data.status);
     const repo = getRepository();
-    const faq = await repo.saveFaq({ ...data, id }, user);
+    const faq = await repo.saveFaq(
+      user.role === "reviewer" ? { ...data, id, status: "draft" } : { ...data, id },
+      user
+    );
     return Response.json({ faq });
   } catch (error) {
     return jsonError(error);

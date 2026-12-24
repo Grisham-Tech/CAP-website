@@ -34,9 +34,8 @@ export async function POST(
 
     const repo = getRepository();
 
-    // Enforce task state, deadline and the single-attempt rule before scoring.
-    await repo.startQuiz(data.taskId, data.participantId);
-
+    // submitQuiz enforces task state, assignment, deadline + grace, server-persisted timer,
+    // and the single-attempt rule atomically before scoring.
     const result = await repo.submitQuiz({
       taskId: data.taskId,
       participantId: data.participantId,
@@ -44,15 +43,19 @@ export async function POST(
       startedAt: data.startedAt,
     });
 
-    // SubmissionDetail extends QueueRow – use rowStatus and id
     return Response.json({
       score: result.score,
       maxPoints: result.maxPoints,
-      submission: {
-        id: result.submission.id,
-        status: result.submission.rowStatus,
-        pointsAwarded: result.submission.pointsAwarded,
-      },
+      correctCount: result.correctCount,
+      totalQuestions: result.totalQuestions,
+      submission: result.submission
+        ? {
+            id: result.submission.id,
+            status: result.submission.rowStatus,
+            pointsAwarded: result.submission.pointsAwarded,
+            finalPoints: result.submission.finalPoints,
+          }
+        : null,
     });
   } catch (error) {
     return jsonError(error);

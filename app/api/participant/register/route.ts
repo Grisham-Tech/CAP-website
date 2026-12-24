@@ -58,6 +58,9 @@ export async function POST(request: Request) {
       branch: data.branch ?? undefined,
       year: data.year ?? undefined,
       phone: data.phone ?? undefined,
+      city: data.city ?? undefined,
+      socialHandles: data.socialHandles ?? undefined,
+      termsAccepted: data.termsAccepted,
     });
 
     const token = createParticipantSessionToken({

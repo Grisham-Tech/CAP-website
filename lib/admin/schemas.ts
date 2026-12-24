@@ -101,12 +101,26 @@ export const bulkApproveSchema = z
 export const grantExtensionSchema = z
   .object({
     taskId: z.string().min(1, "taskId is required").max(64),
-    participantId: z.string().min(1, "participantId is required").max(64),
+    participantId: z.string().min(1, "participantId is required").max(64).optional(),
+    participantIds: z.array(z.string().min(1).max(64)).min(1).max(500).optional(),
+    college: z.string().trim().min(1).max(200).optional(),
     newDeadline: z.string().min(1, "newDeadline is required").max(64),
     reason: z.string().min(5, "Extension reason must be at least 5 characters").max(2000),
     groupLabel: z.string().max(255).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    const hasSingle = Boolean(data.participantId);
+    const hasList = Boolean(data.participantIds && data.participantIds.length > 0);
+    const hasCollege = Boolean(data.college);
+    if (!hasSingle && !hasList && !hasCollege) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Provide participantId, participantIds, or college.",
+        path: ["participantId"],
+      });
+    }
+  });
 
 export const scoreAdjustmentSchema = z
   .object({
@@ -115,7 +129,11 @@ export const scoreAdjustmentSchema = z
     pointsDelta: z.number().int("pointsDelta must be an integer").refine((n) => n !== 0, {
       message: "pointsDelta must be a non-zero integer",
     }),
-    reason: z.string().max(2000).nullable().optional(),
+    reason: z
+      .string({ message: "Audit reason is mandatory (minimum 10 characters)" })
+      .trim()
+      .min(10, "Audit reason must be at least 10 characters")
+      .max(2000),
     requestId: z.string().max(128).optional(),
   })
   .strict();
@@ -163,6 +181,14 @@ export const participantRegisterSchema = z
     branch: z.string().trim().min(2, "Department/branch must be at least 2 characters").max(100),
     year: z.string().trim().min(1, "Year of study is required").max(50),
     phone: z.string().trim().min(10, "Contact phone must be at least 10 digits").max(20),
+    city: z.string().trim().max(100).optional().nullable(),
+    socialHandles: z.record(z.string(), z.string()).optional().nullable(),
+    termsAccepted: z
+      .boolean()
+      .refine((val) => val === true, {
+        message: "You must accept the terms and privacy notice",
+      })
+      .optional(),
   })
   .strict();
 
@@ -291,8 +317,8 @@ export const submitQuizSchema = z
   .object({
     taskId: z.string().min(1, "taskId is required"),
     participantId: z.string().min(1, "participantId is required"),
-    answers: z.record(z.string(), z.number()),
-    startedAt: z.string().min(10, "startedAt is required"),
+    answers: z.record(z.string(), z.array(z.number().int().nonnegative())),
+    startedAt: z.string().min(10, "startedAt is required").optional(),
   })
   .strict();
 
@@ -302,12 +328,54 @@ export const quizQuestionSchema = z
     question: z.string().min(3, "Question text must be at least 3 characters").max(1000),
     options: z.array(z.string().min(1).max(500)).min(2).max(8),
     points: z.number().int().positive("points must be greater than 0").max(1000),
-    correctOptionIndex: z.number().int().nonnegative("correctOptionIndex must be non-negative"),
+    correctOptionIndices: z
+      .array(z.number().int().nonnegative("correctOptionIndices entries must be non-negative"))
+      .min(1, "Select at least one correct option")
+      .optional(),
+    correctOptionIndex: z.number().int().nonnegative("correctOptionIndex must be non-negative").optional(),
   })
   .strict()
-  .refine((question) => question.correctOptionIndex < question.options.length, {
-    message: "correctOptionIndex must reference an existing option",
-    path: ["correctOptionIndex"],
+  .superRefine((question, ctx) => {
+    const indices =
+      question.correctOptionIndices && question.correctOptionIndices.length > 0
+        ? question.correctOptionIndices
+        : typeof question.correctOptionIndex === "number"
+        ? [question.correctOptionIndex]
+        : [];
+
+    if (indices.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "At least one correct option index is required",
+        path: ["correctOptionIndices"],
+      });
+      return;
+    }
+
+    const outOfRange = indices.find((idx) => idx >= question.options.length);
+    if (outOfRange !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Option index ${outOfRange} must reference an existing option`,
+        path: question.correctOptionIndices ? ["correctOptionIndices"] : ["correctOptionIndex"],
+      });
+    }
+  })
+  .transform((question) => {
+    const rawIndices =
+      question.correctOptionIndices && question.correctOptionIndices.length > 0
+        ? question.correctOptionIndices
+        : typeof question.correctOptionIndex === "number"
+        ? [question.correctOptionIndex]
+        : [];
+    const normalized = Array.from(new Set(rawIndices)).sort((a, b) => a - b);
+    return {
+      id: question.id,
+      question: question.question,
+      options: question.options,
+      points: question.points,
+      correctOptionIndices: normalized,
+    };
   });
 
 export const saveQuizSchema = z
@@ -382,10 +450,32 @@ export const cmsTestimonialSchema = z
     quote: z.string().min(5).max(1000),
     verifiedAchievement: z.string().max(200).nullable().optional(),
     consentStatus: z.enum(["granted", "withdrawn"]).default("granted"),
+    consentRecordedAt: z.string().nullable().optional(),
     status: z.enum(["draft", "published", "hidden"]).default("draft"),
     displayOrder: z.number().int().default(0),
   })
   .strict();
+
+export const retroactiveTaskUpdateSchema = z
+  .object({
+    mode: z.enum(["preview", "apply"]).default("preview"),
+    deadline: z.string().min(10, "Valid deadline is required").optional(),
+    graceMinutes: z.number().int().nonnegative().optional(),
+    penaltyRate: z.number().int().min(0).max(100).optional(),
+    penaltyCap: z.number().int().min(0).max(100).optional(),
+    cutoffDays: z.number().int().min(0).max(30).optional(),
+    reason: z.string().trim().max(2000).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.mode === "apply" && (!data.reason || data.reason.trim().length < 10)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Audit reason must be at least 10 characters when applying retroactive changes",
+        path: ["reason"],
+      });
+    }
+  });
 
 export const cmsAnnouncementSchema = z
   .object({

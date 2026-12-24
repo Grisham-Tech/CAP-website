@@ -1,12 +1,21 @@
 import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { calculateFinalScore, calculateSubmissionPenalty, describePenalty } from "@/lib/review-engine/penalty-calculator";
 import { validateAndExtractDriveKey } from "@/lib/admin/validation";
+import {
+  buildQuizSummary,
+  getQuizMaxPoints,
+  matchesAssignedTo,
+  QUIZ_TIMER_BUFFER_MS,
+  sanitizeQuizQuestion,
+  scoreQuizAttempt,
+} from "@/lib/admin/quiz-utils";
 import { ApiError } from "@/lib/admin/auth";
 import type { AdminUser, Participant, PolicySnapshot, QueueRow, ReviewStatus, Submission, Task } from "@/lib/admin/types";
 import * as schema from "@/lib/db/admin-schema";
 import { getPrdSeedData } from "@/lib/repositories/seed/prd-seed";
 import type {
   AnnouncementItem,
+  AuditLogEntry,
   BenefitItem,
   BulkApproveItemResult,
   BulkApproveParams,
@@ -15,6 +24,7 @@ import type {
   CreateScoreAdjustmentParams,
   CreateTaskParams,
   DecideParams,
+  ExtensionItem,
   FaqItem,
   GrantExtensionParams,
   GrantExtensionResult,
@@ -23,9 +33,13 @@ import type {
   LeaderboardEntry,
   LeaderboardResult,
   LeaderboardStateInfo,
+  ListAuditLogsQuery,
+  ListAuditLogsResult,
   ListParticipantsQuery,
+  QuizAttemptSummary,
   QuizDetail,
   QuizQuestion,
+  QuizSummary,
   PublicContent,
   ProgramInfoItem,
   ParticipantDetail,
@@ -36,6 +50,10 @@ import type {
   ParticipantTaskView,
   RegisterParticipantInput,
   ResubmitParams,
+  RetroactiveSubmissionImpact,
+  RetroactiveTaskApplyResult,
+  RetroactiveTaskPatch,
+  RetroactiveTaskPreview,
   ReviseDecisionParams,
   RevokeExtensionResult,
   SaveQuizParams,
@@ -43,8 +61,10 @@ import type {
   SubmissionDetail,
   SubmissionsRepository,
   SubmitParams,
+  SubmitQuizResult,
   SubmitQuizParams,
   TaskReport,
+  TaskReportQuery,
   TestimonialItem,
 } from "@/lib/repositories/types";
 export class DrizzleRepository implements SubmissionsRepository {
@@ -154,7 +174,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         reviewStatus: sub.status,
         assignedReviewerId: sub.assignedReviewerId,
         pointsAwarded: sub.pointsAwarded,
-        finalPoints: sub.finalPoints,
+          finalPoints: sub.finalPoints,
         correctionDeadline: sub.correctionDeadline ? new Date(sub.correctionDeadline) : null,
         policySnapshot: sub.policySnapshot ?? {
           deadline: seedData.tasks[0].deadline,
@@ -461,12 +481,39 @@ export class DrizzleRepository implements SubmissionsRepository {
       dupRows.forEach((d: any) => duplicateKeysSet.add(d.linkKey));
     }
 
+    // Pre-fetch completed hybrid ("both") quiz scores for the current page so QueueRow.finalPoints matches Detail.
+    const hybridScoreByPair = new Map<string, number>();
+    const hybridTaskIds: string[] = Array.from(
+      new Set(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        pageRows.filter((r: any) => r.task.type === "both").map((r: any) => String(r.task.id))
+      )
+    );
+    if (hybridTaskIds.length > 0) {
+      const qrRows = await this.db
+        .select({
+          taskId: schema.quizResponses.taskId,
+          participantId: schema.quizResponses.participantId,
+          score: schema.quizResponses.score,
+        })
+        .from(schema.quizResponses)
+        .where(and(inArray(schema.quizResponses.taskId, hybridTaskIds), eq(schema.quizResponses.isCompleted, true)));
+      for (const qr of qrRows) {
+        hybridScoreByPair.set(`${qr.taskId}:${qr.participantId}`, qr.score);
+      }
+    }
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const queueRows: QueueRow[] = pageRows.map((r: any) => {
       const sub = r.submission;
       const part = r.participant;
       const t = r.task;
       const isSubmitted = !!sub;
+      const subPolicy = sub?.policySnapshot as PolicySnapshot | undefined;
+      const effectiveTaskMaxPoints =
+        isSubmitted && subPolicy?.maxPoints !== undefined ? subPolicy.maxPoints : t.maxPoints;
+      const hybridQuizScore =
+        t.type === "both" ? hybridScoreByPair.get(`${t.id}:${part.id}`) ?? 0 : 0;
 
       const timing = isSubmitted
         ? {
@@ -496,7 +543,7 @@ export class DrizzleRepository implements SubmissionsRepository {
           id: t.id,
           title: t.title,
           type: t.type,
-          maxPoints: t.maxPoints,
+          maxPoints: effectiveTaskMaxPoints,
           deadline: t.deadline.toISOString(),
           graceMinutes: t.graceMinutes,
           penaltyRate: t.penaltyRate,
@@ -513,7 +560,13 @@ export class DrizzleRepository implements SubmissionsRepository {
         pointsAwarded: sub ? sub.pointsAwarded : null,
         penaltyPoints: sub ? sub.penaltyPoints : null,
         penaltyApplied: sub ? sub.penaltyApplied : null,
-        finalPoints: sub ? sub.finalPoints : null,
+        finalPoints: sub
+          ? t.type === "both"
+            ? hybridQuizScore + (sub.finalPoints ?? 0)
+            : sub.finalPoints
+          : t.type === "both" && hybridQuizScore > 0
+          ? hybridQuizScore
+          : null,
         assignedReviewer: r.reviewer ? { id: r.reviewer.id, name: r.reviewer.name } : null,
         flags: {
           duplicateLink: sub ? duplicateKeysSet.has(sub.linkKey) : false,
@@ -552,6 +605,49 @@ export class DrizzleRepository implements SubmissionsRepository {
     };
   }
 
+  private async getQuizSummaryForPair(
+    taskId: string,
+    participantId: string
+  ): Promise<QuizSummary | null> {
+    const [resp] = await this.db
+      .select()
+      .from(schema.quizResponses)
+      .where(
+        and(
+          eq(schema.quizResponses.taskId, taskId),
+          eq(schema.quizResponses.participantId, participantId),
+          eq(schema.quizResponses.isCompleted, true)
+        )
+      )
+      .limit(1);
+    if (!resp) return null;
+
+    const [quiz] = await this.db
+      .select()
+      .from(schema.quizzes)
+      .where(eq(schema.quizzes.id, resp.quizId))
+      .limit(1);
+    if (!quiz) return null;
+
+    const rawQuestions = Array.isArray(quiz.questions) ? (quiz.questions as QuizQuestion[]) : [];
+    const rawAnswers =
+      resp.answers && typeof resp.answers === "object" && !Array.isArray(resp.answers)
+        ? (resp.answers as Record<string, number[] | number>)
+        : {};
+
+    return buildQuizSummary(quiz.title, rawQuestions, rawAnswers, resp.submittedAt.toISOString());
+  }
+
+  private async getQuizMaxForTask(dbInstance: typeof this.db, taskId: string): Promise<number> {
+    const [quiz] = await dbInstance
+      .select({ questions: schema.quizzes.questions })
+      .from(schema.quizzes)
+      .where(eq(schema.quizzes.taskId, taskId))
+      .limit(1);
+    if (!quiz || !Array.isArray(quiz.questions)) return 0;
+    return getQuizMaxPoints(quiz.questions as QuizQuestion[]);
+  }
+
   public async getById(id: string, user: AdminUser): Promise<SubmissionDetail> {
     if (id.startsWith("missing:")) {
       const parts = id.split(":");
@@ -563,6 +659,11 @@ export class DrizzleRepository implements SubmissionsRepository {
         .where(eq(schema.participants.id, participantId));
       const [task] = await this.db.select().from(schema.tasks).where(eq(schema.tasks.id, taskId));
       if (!part || !task) throw new ApiError(404, "NOT_FOUND", "Participant or task was not found.");
+
+      const quizSummary = await this.getQuizSummaryForPair(task.id, part.id);
+      const quizMax = task.type === "both" ? await this.getQuizMaxForTask(this.db, task.id) : 0;
+      const effectiveTaskMaxPoints =
+        task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
 
       return {
         rowKey: `${task.id}:${part.id}`,
@@ -580,7 +681,7 @@ export class DrizzleRepository implements SubmissionsRepository {
           id: task.id,
           title: task.title,
           type: task.type,
-          maxPoints: task.maxPoints,
+          maxPoints: effectiveTaskMaxPoints,
           deadline: task.deadline.toISOString(),
           graceMinutes: task.graceMinutes,
           penaltyRate: task.penaltyRate,
@@ -597,7 +698,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         pointsAwarded: null,
         penaltyPoints: null,
         penaltyApplied: null,
-        finalPoints: null,
+        finalPoints: quizSummary ? quizSummary.score : null,
         assignedReviewer: null,
         flags: { duplicateLink: false },
         versions: [],
@@ -616,6 +717,7 @@ export class DrizzleRepository implements SubmissionsRepository {
           canRevise: false,
           assignedReviewerName: "Unassigned",
         },
+        quizSummary,
         duplicateNotice: null,
         participantStats: { duplicateFlagsCount: 0, rejectionsCount: 0 },
       };
@@ -775,6 +877,10 @@ export class DrizzleRepository implements SubmissionsRepository {
     const policy = (sub.policySnapshot as PolicySnapshot) || task;
     const effectiveMaxPoints = policy.maxPoints ?? task.maxPoints;
     const effectivePenaltyRate = policy.penaltyRate ?? task.penaltyRate;
+    const quizSummary =
+      task.type === "quiz" || task.type === "both"
+        ? await this.getQuizSummaryForPair(task.id, part.id)
+        : null;
 
     return {
       rowKey: `${task.id}:${part.id}`,
@@ -809,7 +915,10 @@ export class DrizzleRepository implements SubmissionsRepository {
       pointsAwarded: sub.pointsAwarded,
       penaltyPoints: sub.penaltyPoints,
       penaltyApplied: sub.penaltyApplied,
-      finalPoints: sub.finalPoints,
+      finalPoints:
+        task.type === "both"
+          ? (quizSummary?.score ?? 0) + (sub.finalPoints ?? 0)
+          : sub.finalPoints,
       assignedReviewer: reviewer ? { id: reviewer.id, name: reviewer.name } : null,
       flags: { duplicateLink: duplicateLinks.length > 0 },
       versions: versions.map((v: typeof schema.submissionVersions.$inferSelect) => ({
@@ -840,6 +949,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         canRevise: user.role === "super_admin" && sub.reviewStatus !== "pending_review",
         assignedReviewerName: reviewer?.name ?? "Unassigned",
       },
+      quizSummary,
       duplicateNotice,
       participantStats,
     };
@@ -849,11 +959,18 @@ export class DrizzleRepository implements SubmissionsRepository {
     // Acquire PostgreSQL advisory transaction lock to strictly serialize concurrent rank recalculations
     await this.db.execute(sql`SELECT pg_advisory_xact_lock(42001);`);
 
-    // 1. Recompute participant totals
+    // 1. Recompute participant totals (approved proof/quiz submissions + all completed hybrid quiz scores + adjustments).
+    // Note: for `both` tasks, `submissions.final_points` holds ONLY the proof net score (per submissions_scores_chk)
+    // and `quiz_responses.score` holds the quiz score, so summing both never double-counts.
     await this.db.execute(sql`
       UPDATE cap.participants p SET total_points =
           COALESCE((SELECT SUM(final_points) FROM cap.submissions
                     WHERE participant_id = p.id AND review_status = 'approved'), 0)
+        + COALESCE((SELECT SUM(qr.score) FROM cap.quiz_responses qr
+                    JOIN cap.tasks t ON t.id = qr.task_id
+                    WHERE qr.participant_id = p.id
+                      AND qr.is_completed = true
+                      AND t.type = 'both'), 0)
         + COALESCE((SELECT SUM(points_delta) FROM cap.score_adjustments
                     WHERE participant_id = p.id), 0)
     `);
@@ -1185,7 +1302,8 @@ export class DrizzleRepository implements SubmissionsRepository {
 
       const awarded =
         params.decision === "rejected" ? 0 : params.decision === "approved" ? params.pointsAwarded! : null;
-      const score = awarded === null ? null : calculateFinalScore(awarded, sub.penaltyPoints, effectiveMaxPoints);
+      const score =
+        awarded === null ? null : calculateFinalScore(awarded, sub.penaltyPoints, effectiveMaxPoints);
       const correctionDeadline =
         params.decision === "needs_changes"
           ? new Date(Date.now() + effectiveCorrectionWindowDays * 86_400_000)
@@ -1406,6 +1524,12 @@ export class DrizzleRepository implements SubmissionsRepository {
       if (task.type === "quiz") {
         throw new ApiError(422, "INVALID_TASK_TYPE", "Quiz tasks cannot be submitted via Drive link.");
       }
+      if (task.state !== "Live") {
+        throw new ApiError(409, "TASK_NOT_LIVE", "This task is not open for submissions.");
+      }
+      if (!matchesAssignedTo(task.assignedTo, { id: part.id, college: part.college })) {
+        throw new ApiError(403, "FORBIDDEN", "This task is not assigned to you.");
+      }
 
       const [existing] = await txRepo.db
         .select()
@@ -1449,12 +1573,17 @@ export class DrizzleRepository implements SubmissionsRepository {
         );
       }
 
+      const quizMaxPoints =
+        task.type === "both" ? await this.getQuizMaxForTask(txRepo.db, task.id) : 0;
+      const proofMaxPoints =
+        task.type === "both" ? Math.max(0, task.maxPoints - quizMaxPoints) : task.maxPoints;
+
       const penalty = calculateSubmissionPenalty(now, {
         deadline: effectiveDeadline,
         graceMinutes: task.graceMinutes,
         penaltyRate: task.penaltyRate,
         penaltyCap: task.penaltyCap,
-        maxPoints: task.maxPoints,
+        maxPoints: proofMaxPoints,
         cutoffDays: task.cutoffDays,
       });
 
@@ -1481,7 +1610,7 @@ export class DrizzleRepository implements SubmissionsRepository {
           graceMinutes: task.graceMinutes,
           penaltyRate: task.penaltyRate,
           penaltyCap: task.penaltyCap,
-          maxPoints: task.maxPoints,
+          maxPoints: proofMaxPoints,
           cutoffDays: task.cutoffDays,
           correctionWindowDays: task.correctionWindowDays,
         },
@@ -1547,20 +1676,46 @@ export class DrizzleRepository implements SubmissionsRepository {
         throw new ApiError(403, "FORBIDDEN", "You can only resubmit for your own submission.");
       }
 
-      if (sub.reviewStatus !== "needs_changes") {
+      const now = new Date();
+      if (sub.reviewStatus === "pending_review") {
+        // Allow pre-deadline proof edits before review (PRD 6.1 D) while preserving firstSubmittedAt/penalty.
+        if (sub.driveLink.startsWith("in-site-quiz://")) {
+          throw new ApiError(422, "INVALID_TRANSITION", "Quiz-only submissions cannot be updated with a Drive link.");
+        }
+        const [task] = await txRepo.db.select().from(schema.tasks).where(eq(schema.tasks.id, sub.taskId));
+        if (!task) throw new ApiError(404, "NOT_FOUND", "Task was not found.");
+        const [activeExt] = await txRepo.db
+          .select()
+          .from(schema.extensions)
+          .where(
+            and(
+              eq(schema.extensions.taskId, sub.taskId),
+              eq(schema.extensions.participantId, sub.participantId),
+              isNull(schema.extensions.revokedAt)
+            )
+          )
+          .limit(1);
+        const effectiveDeadline = activeExt ? activeExt.newDeadline : task.deadline;
+        if (now.getTime() > effectiveDeadline.getTime()) {
+          throw new ApiError(
+            422,
+            "DEADLINE_PASSED",
+            "Cannot edit a pending submission after the task deadline has passed."
+          );
+        }
+      } else if (sub.reviewStatus === "needs_changes") {
+        if (sub.correctionDeadline && now.getTime() > sub.correctionDeadline.getTime()) {
+          throw new ApiError(
+            422,
+            "CORRECTION_WINDOW_EXPIRED",
+            "The correction window has expired. Resubmissions are closed for this task."
+          );
+        }
+      } else {
         throw new ApiError(
           422,
           "INVALID_TRANSITION",
-          `Cannot resubmit. Current status is ${sub.reviewStatus}. Only submissions in "needs_changes" can be resubmitted.`
-        );
-      }
-
-      const now = new Date();
-      if (sub.correctionDeadline && now.getTime() > sub.correctionDeadline.getTime()) {
-        throw new ApiError(
-          422,
-          "CORRECTION_WINDOW_EXPIRED",
-          "The correction window has expired. Resubmissions are closed for this task."
+          `Cannot resubmit. Current status is ${sub.reviewStatus}. Only submissions in "needs_changes" or pre-deadline "pending_review" can be updated.`
         );
       }
 
@@ -2324,6 +2479,9 @@ export class DrizzleRepository implements SubmissionsRepository {
         branch: input.branch?.trim() || null,
         year: input.year?.trim() || null,
         phone: input.phone?.trim() || null,
+        city: input.city?.trim() || null,
+        socialHandles: input.socialHandles ?? null,
+        termsAcceptedAt: input.termsAccepted ? new Date() : null,
         status: "Active",
         totalPoints: 0,
         rank: null,
@@ -2367,6 +2525,73 @@ export class DrizzleRepository implements SubmissionsRepository {
         .where(and(eq(schema.submissions.taskId, t.id), eq(schema.submissions.participantId, participantId)))
         .limit(1);
 
+      const sub = subRows[0] || null;
+
+      let quizAttempt: QuizAttemptSummary | null = null;
+      let quizMaxPoints = 0;
+      if (t.type === "quiz" || t.type === "both") {
+        const [quizRow] = await this.db
+          .select()
+          .from(schema.quizzes)
+          .where(eq(schema.quizzes.taskId, t.id))
+          .limit(1);
+        const rawQuestions =
+          quizRow && Array.isArray(quizRow.questions) ? (quizRow.questions as QuizQuestion[]) : [];
+        quizMaxPoints = getQuizMaxPoints(rawQuestions);
+
+        const [qrRow] = await this.db
+          .select()
+          .from(schema.quizResponses)
+          .where(
+            and(
+              eq(schema.quizResponses.taskId, t.id),
+              eq(schema.quizResponses.participantId, participantId)
+            )
+          )
+          .limit(1);
+
+        if (qrRow && qrRow.isCompleted && quizRow) {
+          const rawAnswers =
+            qrRow.answers && typeof qrRow.answers === "object" && !Array.isArray(qrRow.answers)
+              ? (qrRow.answers as Record<string, number[] | number>)
+              : {};
+          const summary = buildQuizSummary(
+            quizRow.title,
+            rawQuestions,
+            rawAnswers,
+            qrRow.submittedAt.toISOString()
+          );
+          quizAttempt = {
+            completed: true,
+            score: summary.score,
+            maxQuizPoints: summary.maxQuizPoints,
+            correctCount: summary.correctCount,
+            totalQuestions: summary.totalQuestions,
+            submittedAt: qrRow.submittedAt.toISOString(),
+            startedAt: qrRow.startedAt.toISOString(),
+          };
+        } else if (qrRow && !qrRow.isCompleted) {
+          quizAttempt = {
+            completed: false,
+            score: 0,
+            maxQuizPoints: quizMaxPoints,
+            correctCount: 0,
+            totalQuestions: rawQuestions.length,
+            submittedAt: "",
+            startedAt: qrRow.startedAt.toISOString(),
+          };
+        }
+      }
+
+      // Show all Live tasks targeted to this participant, plus Closed tasks they already submitted/attempted.
+      const hasActivity = Boolean(sub || quizAttempt?.completed);
+      if (t.state === "Closed" && !hasActivity) {
+        continue;
+      }
+      if (!hasActivity && !matchesAssignedTo(t.assignedTo, { id: part.id, college: part.college })) {
+        continue;
+      }
+
       const extRows = await this.db
         .select()
         .from(schema.extensions)
@@ -2380,7 +2605,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         .limit(1);
 
       const effectiveDeadline = extRows[0] ? extRows[0].newDeadline.toISOString() : t.deadline.toISOString();
-      const sub = subRows[0] || null;
+      const proofMaxPoints = t.type === "both" ? Math.max(0, t.maxPoints - quizMaxPoints) : t.maxPoints;
 
       const evalTime = sub?.firstSubmittedAt ? sub.firstSubmittedAt : now;
       const penaltyRes = calculateSubmissionPenalty(evalTime, {
@@ -2388,15 +2613,20 @@ export class DrizzleRepository implements SubmissionsRepository {
         graceMinutes: t.graceMinutes,
         penaltyRate: t.penaltyRate,
         penaltyCap: t.penaltyCap,
-        maxPoints: t.maxPoints,
+        maxPoints: proofMaxPoints,
         cutoffDays: t.cutoffDays,
       });
 
       const isCutoffPassed = now.getTime() > new Date(effectiveDeadline).getTime() + t.cutoffDays * 86_400_000;
-      const canSubmit = !sub && !isCutoffPassed && t.type !== "quiz";
+      const isDeadlinePassed = now.getTime() > new Date(effectiveDeadline).getTime();
+      const canSubmit = t.state === "Live" && !sub && !isCutoffPassed && t.type !== "quiz";
       const canResubmit =
-        sub?.reviewStatus === "needs_changes" &&
-        (!sub.correctionDeadline || now.getTime() <= sub.correctionDeadline.getTime());
+        Boolean(sub) &&
+        ((sub!.reviewStatus === "needs_changes" &&
+          (!sub!.correctionDeadline || now.getTime() <= sub!.correctionDeadline.getTime())) ||
+          (sub!.reviewStatus === "pending_review" &&
+            !sub!.driveLink.startsWith("in-site-quiz://") &&
+            !isDeadlinePassed));
 
       let reviewerFeedback: string | null = null;
       let historyItems: Submission["history"] = [];
@@ -2460,6 +2690,7 @@ export class DrizzleRepository implements SubmissionsRepository {
         task: {
           id: t.id,
           title: t.title,
+          description: t.description ?? null,
           type: t.type,
           maxPoints: t.maxPoints,
           deadline: t.deadline.toISOString(),
@@ -2468,6 +2699,9 @@ export class DrizzleRepository implements SubmissionsRepository {
           penaltyCap: t.penaltyCap,
           cutoffDays: t.cutoffDays,
           correctionWindowDays: t.correctionWindowDays,
+          isMandatory: t.isMandatory,
+          assignedTo: t.assignedTo,
+          state: t.state,
         },
         submission: sub
           ? {
@@ -2480,13 +2714,14 @@ export class DrizzleRepository implements SubmissionsRepository {
             rev: sub.rev,
             pointsAwarded: sub.pointsAwarded,
             penaltyApplied: sub.penaltyApplied,
-            finalPoints: sub.finalPoints,
+                  finalPoints: sub.finalPoints,
             correctionDeadline: sub.correctionDeadline ? sub.correctionDeadline.toISOString() : null,
             reviewerFeedback,
             effectiveDeadline,
             history: historyItems,
           }
           : null,
+        quizAttempt,
         timing: {
           isLate: penaltyRes.isLate,
           badge: penaltyRes.timingBadge,
@@ -2531,6 +2766,8 @@ export class DrizzleRepository implements SubmissionsRepository {
     if (query.branch) conditions.push(eq(schema.participants.branch, query.branch));
     if (query.year) conditions.push(eq(schema.participants.year, query.year));
     if (query.status && query.status !== "all") conditions.push(eq(schema.participants.status, query.status));
+    if (query.rankMin !== undefined) conditions.push(gte(schema.participants.rank, query.rankMin));
+    if (query.rankMax !== undefined) conditions.push(lte(schema.participants.rank, query.rankMax));
 
     // Derived filters (PRD 6.2 B): tasks completed and late count.
     const tasksCompletedExpr = sql<number>`(select count(*) from ${schema.submissions} s where s.participant_id = ${schema.participants.id} and s.review_status = 'approved')`;
@@ -3255,26 +3492,356 @@ export class DrizzleRepository implements SubmissionsRepository {
     });
   }
 
-  public async getTaskReport(taskId: string): Promise<TaskReport> {
+  public async getTaskReport(taskId: string, query?: TaskReportQuery): Promise<TaskReport> {
     const task = await this.getTaskById(taskId);
     if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found");
 
-    const result = await this.list({ taskId, pageSize: 1000 });
+    const baseResult = await this.list({ taskId, pageSize: 1000 });
+    let rows = baseResult.submissions;
+
+    if (query?.status && query.status !== "all" && query.status !== "assigned") {
+      if (query.status === "on_time" || query.status === "onTime") {
+        rows = rows.filter((r) => r.rowStatus !== "missing" && !r.timing.isLate);
+      } else if (query.status === "late") {
+        rows = rows.filter((r) => r.rowStatus !== "missing" && r.timing.isLate);
+      } else {
+        rows = rows.filter((r) => r.rowStatus === query.status);
+      }
+    }
+    if (query?.college) {
+      const targetCollege = query.college.trim().toLowerCase();
+      rows = rows.filter((r) => r.participant.college.trim().toLowerCase() === targetCollege);
+    }
+    if (query?.reviewerId) {
+      if (query.reviewerId === "unassigned") {
+        rows = rows.filter((r) => !r.assignedReviewer);
+      } else {
+        rows = rows.filter((r) => r.assignedReviewer?.id === query.reviewerId);
+      }
+    }
+    if (query?.timing === "on_time") {
+      rows = rows.filter((r) => r.rowStatus !== "missing" && !r.timing.isLate);
+    } else if (query?.timing === "late") {
+      rows = rows.filter((r) => r.rowStatus !== "missing" && r.timing.isLate);
+    } else if (query?.timing === "missing") {
+      rows = rows.filter((r) => r.rowStatus === "missing");
+    }
+
     return {
       taskId,
       taskTitle: task.title,
       counts: {
-        assigned: result.counts.all,
-        onTime: result.counts.all - result.counts.late - result.counts.missing,
-        late: result.counts.late,
-        pendingReview: result.counts.pending_review,
-        approved: result.counts.approved,
-        needsChanges: result.counts.needs_changes,
-        rejected: result.counts.rejected,
-        missing: result.counts.missing,
+        assigned: baseResult.counts.all,
+        onTime: baseResult.counts.all - baseResult.counts.late - baseResult.counts.missing,
+        late: baseResult.counts.late,
+        pendingReview: baseResult.counts.pending_review,
+        approved: baseResult.counts.approved,
+        needsChanges: baseResult.counts.needs_changes,
+        rejected: baseResult.counts.rejected,
+        missing: baseResult.counts.missing,
       },
-      participants: result.submissions,
+      participants: rows,
+      filters: {
+        colleges: baseResult.filters.colleges,
+        reviewers: baseResult.filters.reviewers,
+      },
     };
+  }
+
+  public async listExtensions(taskId?: string): Promise<ExtensionItem[]> {
+    let q = this.db
+      .select({
+        ext: schema.extensions,
+        taskTitle: schema.tasks.title,
+        participantName: schema.participants.name,
+      })
+      .from(schema.extensions)
+      .leftJoin(schema.tasks, eq(schema.extensions.taskId, schema.tasks.id))
+      .leftJoin(schema.participants, eq(schema.extensions.participantId, schema.participants.id));
+
+    if (taskId) {
+      q = q.where(eq(schema.extensions.taskId, taskId));
+    }
+    const rows = await q.orderBy(desc(schema.extensions.grantedAt));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return rows.map((row: any) => ({
+      id: row.ext.id,
+      taskId: row.ext.taskId,
+      taskTitle: row.taskTitle ?? undefined,
+      participantId: row.ext.participantId,
+      participantName: row.participantName ?? undefined,
+      groupLabel: row.ext.groupLabel ?? null,
+      originalDeadline: row.ext.originalDeadline.toISOString(),
+      newDeadline: row.ext.newDeadline.toISOString(),
+      reason: row.ext.reason,
+      grantedBy: row.ext.grantedBy,
+      grantedAt: row.ext.grantedAt.toISOString(),
+      revokedAt: row.ext.revokedAt?.toISOString() ?? null,
+      revokedBy: row.ext.revokedBy ?? null,
+    }));
+  }
+
+  public async listAuditLogs(
+    query: ListAuditLogsQuery,
+    actor: AdminUser
+  ): Promise<ListAuditLogsResult> {
+    if (actor.role === "viewer") {
+      throw new ApiError(403, "FORBIDDEN", "Viewers cannot access audit logs.");
+    }
+    const page = Math.max(1, query.page || 1);
+    const pageSize = Math.min(200, Math.max(1, query.pageSize || 50));
+    const offset = (page - 1) * pageSize;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const conditions: any[] = [];
+    if (actor.role === "reviewer") {
+      conditions.push(eq(schema.historyAuditLogs.changedBy, actor.id));
+    } else if (query.changedBy) {
+      conditions.push(eq(schema.historyAuditLogs.changedBy, query.changedBy));
+    }
+    if (query.entity) conditions.push(eq(schema.historyAuditLogs.entity, query.entity));
+    if (query.action) conditions.push(eq(schema.historyAuditLogs.action, query.action));
+
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const [{ count }] = await this.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(schema.historyAuditLogs)
+      .where(whereClause);
+
+    const rows = await this.db
+      .select()
+      .from(schema.historyAuditLogs)
+      .where(whereClause)
+      .orderBy(desc(schema.historyAuditLogs.timestamp))
+      .limit(pageSize)
+      .offset(offset);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const logs: AuditLogEntry[] = rows.map((r: any) => ({
+      id: r.id,
+      entity: r.entity,
+      entityId: r.entityId,
+      action: r.action,
+      oldValue: r.oldValue,
+      newValue: r.newValue,
+      reason: r.reason,
+      changedBy: r.changedBy,
+      requestId: r.requestId,
+      timestamp: r.timestamp.toISOString(),
+    }));
+
+    return { logs, total: Number(count) || 0, page, pageSize };
+  }
+
+  public async previewRetroactiveTaskUpdate(
+    taskId: string,
+    patch: RetroactiveTaskPatch
+  ): Promise<RetroactiveTaskPreview> {
+    const [task] = await this.db.select().from(schema.tasks).where(eq(schema.tasks.id, taskId));
+    if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found.");
+
+    const nextDeadline = patch.deadline ? new Date(patch.deadline) : task.deadline;
+    const nextGrace = patch.graceMinutes ?? task.graceMinutes;
+    const nextRate = patch.penaltyRate ?? task.penaltyRate;
+    const nextCap = patch.penaltyCap ?? task.penaltyCap;
+    const nextCutoff = patch.cutoffDays ?? task.cutoffDays;
+
+    const subs = await this.db
+      .select({
+        sub: schema.submissions,
+        participantName: schema.participants.name,
+      })
+      .from(schema.submissions)
+      .innerJoin(schema.participants, eq(schema.submissions.participantId, schema.participants.id))
+      .where(eq(schema.submissions.taskId, taskId));
+
+    const quizMax = task.type === "both" ? await this.getQuizMaxForTask(this.db, taskId) : 0;
+    const proofMax = task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
+
+    const impacts: RetroactiveSubmissionImpact[] = [];
+    for (const { sub, participantName } of subs) {
+      if (sub.driveLink.startsWith("in-site-quiz://")) continue;
+      const [activeExt] = await this.db
+        .select({ newDeadline: schema.extensions.newDeadline })
+        .from(schema.extensions)
+        .where(
+          and(
+            eq(schema.extensions.taskId, taskId),
+            eq(schema.extensions.participantId, sub.participantId),
+            isNull(schema.extensions.revokedAt)
+          )
+        )
+        .limit(1);
+      const effectiveDeadline = activeExt?.newDeadline ?? nextDeadline;
+      const recalc = calculateSubmissionPenalty(sub.firstSubmittedAt, {
+        deadline: effectiveDeadline,
+        graceMinutes: nextGrace,
+        penaltyRate: nextRate,
+        penaltyCap: nextCap,
+        maxPoints: proofMax,
+        cutoffDays: nextCutoff,
+      });
+
+      const oldPenalty = sub.penaltyPoints;
+      const newPenalty = recalc.penaltyPoints;
+      let newFinal = sub.finalPoints;
+      if (sub.reviewStatus === "approved" && sub.pointsAwarded !== null) {
+        const proofScore = calculateFinalScore(sub.pointsAwarded, newPenalty, proofMax);
+        newFinal = proofScore.finalPoints;
+      }
+
+      if (oldPenalty !== newPenalty || sub.finalPoints !== newFinal) {
+        impacts.push({
+          submissionId: sub.id,
+          participantId: sub.participantId,
+          participantName,
+          oldPenaltyPoints: oldPenalty,
+          newPenaltyPoints: newPenalty,
+          oldFinalPoints: sub.finalPoints,
+          newFinalPoints: newFinal,
+        });
+      }
+    }
+
+    return {
+      taskId,
+      taskTitle: task.title,
+      affectedCount: impacts.length,
+      impacts,
+    };
+  }
+
+  public async applyRetroactiveTaskUpdate(
+    taskId: string,
+    patch: RetroactiveTaskPatch,
+    reason: string,
+    actor: AdminUser
+  ): Promise<RetroactiveTaskApplyResult> {
+    if (actor.role !== "super_admin") {
+      throw new ApiError(403, "FORBIDDEN", "Only Super Admins can apply retroactive policy changes.");
+    }
+    if (!reason || reason.trim().length < 10) {
+      throw new ApiError(422, "REASON_REQUIRED", "Audit reason must be at least 10 characters.");
+    }
+
+    return this.runInTx(async (txRepo) => {
+      const [task] = await txRepo.db.select().from(schema.tasks).where(eq(schema.tasks.id, taskId));
+      if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found.");
+
+      const preview = await txRepo.previewRetroactiveTaskUpdate(taskId, patch);
+      const nextDeadline = patch.deadline ? new Date(patch.deadline) : task.deadline;
+      const nextGrace = patch.graceMinutes ?? task.graceMinutes;
+      const nextRate = patch.penaltyRate ?? task.penaltyRate;
+      const nextCap = patch.penaltyCap ?? task.penaltyCap;
+      const nextCutoff = patch.cutoffDays ?? task.cutoffDays;
+
+      await txRepo.db
+        .update(schema.tasks)
+        .set({
+          deadline: nextDeadline,
+          graceMinutes: nextGrace,
+          penaltyRate: nextRate,
+          penaltyCap: nextCap,
+          cutoffDays: nextCutoff,
+        })
+        .where(eq(schema.tasks.id, taskId));
+
+      const quizMax = task.type === "both" ? await txRepo.getQuizMaxForTask(txRepo.db, taskId) : 0;
+      const proofMax = task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
+
+      for (const impact of preview.impacts) {
+        const [sub] = await txRepo.db
+          .select()
+          .from(schema.submissions)
+          .where(eq(schema.submissions.id, impact.submissionId));
+        if (!sub) continue;
+
+        const [activeExt] = await txRepo.db
+          .select({ newDeadline: schema.extensions.newDeadline })
+          .from(schema.extensions)
+          .where(
+            and(
+              eq(schema.extensions.taskId, taskId),
+              eq(schema.extensions.participantId, sub.participantId),
+              isNull(schema.extensions.revokedAt)
+            )
+          )
+          .limit(1);
+        const effectiveDeadline = activeExt?.newDeadline ?? nextDeadline;
+        const recalc = calculateSubmissionPenalty(sub.firstSubmittedAt, {
+          deadline: effectiveDeadline,
+          graceMinutes: nextGrace,
+          penaltyRate: nextRate,
+          penaltyCap: nextCap,
+          maxPoints: proofMax,
+          cutoffDays: nextCutoff,
+        });
+
+        let penaltyApplied = sub.penaltyApplied;
+        let finalPoints = sub.finalPoints;
+        if (sub.reviewStatus === "approved" && sub.pointsAwarded !== null) {
+          const proofScore = calculateFinalScore(sub.pointsAwarded, recalc.penaltyPoints, proofMax);
+          penaltyApplied = proofScore.penaltyApplied;
+          finalPoints = proofScore.finalPoints;
+        }
+
+        await txRepo.db
+          .update(schema.submissions)
+          .set({
+            isLate: recalc.isLate,
+            penaltyDays: recalc.penaltyDays,
+            penaltyPoints: recalc.penaltyPoints,
+            penaltyApplied,
+            finalPoints,
+            policySnapshot: {
+              deadline: effectiveDeadline.toISOString(),
+              graceMinutes: nextGrace,
+              penaltyRate: nextRate,
+              penaltyCap: nextCap,
+              maxPoints: proofMax,
+              cutoffDays: nextCutoff,
+              correctionWindowDays: task.correctionWindowDays,
+            },
+            rev: sub.rev + 1,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.submissions.id, sub.id));
+      }
+
+      await txRepo.db.insert(schema.historyAuditLogs).values({
+        id: crypto.randomUUID(),
+        entity: "task",
+        entityId: taskId,
+        action: "recalc_penalty",
+        oldValue: {
+          deadline: task.deadline.toISOString(),
+          graceMinutes: task.graceMinutes,
+          penaltyRate: task.penaltyRate,
+          penaltyCap: task.penaltyCap,
+          cutoffDays: task.cutoffDays,
+        },
+        newValue: {
+          deadline: nextDeadline.toISOString(),
+          graceMinutes: nextGrace,
+          penaltyRate: nextRate,
+          penaltyCap: nextCap,
+          cutoffDays: nextCutoff,
+          affectedCount: preview.affectedCount,
+        },
+        reason: reason.trim(),
+        changedBy: actor.id,
+        requestId: crypto.randomUUID(),
+      });
+
+      await txRepo.recalculateTotalsAndRanks();
+
+      return {
+        ...preview,
+        applied: true,
+        recalculatedParticipants: preview.affectedCount > 0,
+      };
+    });
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -3286,12 +3853,9 @@ export class DrizzleRepository implements SubmissionsRepository {
     sanitize = false
   ): QuizDetail {
     const rawQuestions = Array.isArray(q.questions) ? (q.questions as QuizQuestion[]) : [];
-    const questions = rawQuestions.map((question) => {
-      if (!sanitize) return question;
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { correctOptionIndex, ...rest } = question;
-      return rest;
-    });
+    const questions = rawQuestions.map((question) =>
+      sanitize ? sanitizeQuizQuestion(question) : question
+    );
     return {
       id: q.id,
       taskId: q.taskId,
@@ -3420,7 +3984,10 @@ export class DrizzleRepository implements SubmissionsRepository {
     return q ? this.toQuizDetail(q, sanitize) : null;
   }
 
-  public async startQuiz(taskId: string, participantId: string): Promise<QuizDetail> {
+  public async startQuiz(
+    taskId: string,
+    participantId: string
+  ): Promise<QuizDetail & { startedAt?: string; expiresAt?: string }> {
     const task = await this.getTaskById(taskId);
     if (!task) {
       throw new ApiError(404, "NOT_FOUND", `Task '${taskId}' not found.`);
@@ -3432,8 +3999,13 @@ export class DrizzleRepository implements SubmissionsRepository {
       throw new ApiError(409, "QUIZ_NOT_OPEN", "This quiz is not open for attempts yet.");
     }
 
+    const participant = await this.findParticipant(participantId);
+    if (participant && !matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+      throw new ApiError(403, "FORBIDDEN", "This quiz is not assigned to you.");
+    }
+
     const [existing] = await this.db
-      .select({ id: schema.quizResponses.id })
+      .select()
       .from(schema.quizResponses)
       .where(
         and(
@@ -3441,7 +4013,7 @@ export class DrizzleRepository implements SubmissionsRepository {
           eq(schema.quizResponses.participantId, participantId)
         )
       );
-    if (existing) {
+    if (existing && existing.isCompleted) {
       throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
     }
 
@@ -3450,7 +4022,18 @@ export class DrizzleRepository implements SubmissionsRepository {
       throw new ApiError(404, "NOT_FOUND", "No quiz found for this task.");
     }
 
-    // Honor participant-specific extensions, then fall back to the task deadline + grace period.
+    // Honor participant-specific active extensions, then task assignment / task deadline + grace period.
+    const [activeExt] = await this.db
+      .select({ newDeadline: schema.extensions.newDeadline })
+      .from(schema.extensions)
+      .where(
+        and(
+          eq(schema.extensions.taskId, taskId),
+          eq(schema.extensions.participantId, participantId),
+          isNull(schema.extensions.revokedAt)
+        )
+      )
+      .limit(1);
     const [assignment] = await this.db
       .select({ effectiveDeadlineAt: schema.taskAssignments.effectiveDeadlineAt })
       .from(schema.taskAssignments)
@@ -3460,7 +4043,9 @@ export class DrizzleRepository implements SubmissionsRepository {
           eq(schema.taskAssignments.participantId, participantId)
         )
       );
-    const deadline = assignment?.effectiveDeadlineAt
+    const deadline = activeExt?.newDeadline
+      ? activeExt.newDeadline.getTime()
+      : assignment?.effectiveDeadlineAt
       ? assignment.effectiveDeadlineAt.getTime()
       : new Date(task.deadline).getTime();
     const closesAt = deadline + (task.graceMinutes ?? 0) * 60_000;
@@ -3468,104 +4053,255 @@ export class DrizzleRepository implements SubmissionsRepository {
       throw new ApiError(409, "DEADLINE_PASSED", "The deadline for this quiz has passed.");
     }
 
-    return quiz;
+    // Persist a server-side draft row on first start so timer enforcement cannot be spoofed client-side.
+    const now = new Date();
+    let startedAt = existing?.startedAt;
+    if (!startedAt) {
+      const responseId = `qr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      await this.db
+        .insert(schema.quizResponses)
+        .values({
+          id: responseId,
+          quizId: quiz.id,
+          taskId,
+          participantId,
+          answers: {},
+          score: 0,
+          startedAt: now,
+          submittedAt: now,
+          isCompleted: false,
+        })
+        .onConflictDoNothing();
+      const [inserted] = await this.db
+        .select({ startedAt: schema.quizResponses.startedAt })
+        .from(schema.quizResponses)
+        .where(
+          and(
+            eq(schema.quizResponses.taskId, taskId),
+            eq(schema.quizResponses.participantId, participantId)
+          )
+        )
+        .limit(1);
+      startedAt = inserted?.startedAt ?? now;
+    }
+
+    const durationExpiresAt = startedAt.getTime() + quiz.durationMinutes * 60_000;
+    const expiresAtMs = Math.min(durationExpiresAt, closesAt);
+
+    return {
+      ...quiz,
+      startedAt: startedAt.toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
   }
 
-  public async submitQuiz(params: SubmitQuizParams): Promise<{ score: number; maxPoints: number; submission: SubmissionDetail }> {
-    const quiz = await this.getQuizByTaskId(params.taskId, false);
-    if (!quiz) throw new ApiError(404, "NOT_FOUND", "Quiz not found for this task");
-    const task = await this.getTaskById(params.taskId);
-
-    const [existingResp] = await this.db
-      .select()
-      .from(schema.quizResponses)
-      .where(and(eq(schema.quizResponses.taskId, params.taskId), eq(schema.quizResponses.participantId, params.participantId)));
-    if (existingResp) {
-      throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
-    }
-
-    let earnedScore = 0;
-    let totalMax = 0;
-    for (const q of quiz.questions) {
-      totalMax += q.points;
-      const selected = params.answers[q.id];
-      if (selected !== undefined && selected === q.correctOptionIndex) {
-        earnedScore += q.points;
+  public async submitQuiz(params: SubmitQuizParams): Promise<SubmitQuizResult> {
+    return this.runInTx(async (txRepo) => {
+      const task = await txRepo.getTaskById(params.taskId);
+      if (!task) {
+        throw new ApiError(404, "NOT_FOUND", `Task '${params.taskId}' not found.`);
       }
-    }
+      if (task.type !== "quiz" && task.type !== "both") {
+        throw new ApiError(409, "NOT_A_QUIZ", "This task does not have an in-site quiz.");
+      }
+      if (task.state !== "Live") {
+        throw new ApiError(409, "QUIZ_NOT_OPEN", "This quiz is not open for attempts yet.");
+      }
 
-    const responseId = `qr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const now = new Date();
-    await this.db.insert(schema.quizResponses).values({
-      id: responseId,
-      quizId: quiz.id,
-      taskId: params.taskId,
-      participantId: params.participantId,
-      answers: params.answers,
-      score: earnedScore,
-      startedAt: new Date(params.startedAt),
-      submittedAt: now,
-      isCompleted: true,
-    });
+      const participant = await txRepo.findParticipant(params.participantId);
+      if (participant && !matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+        throw new ApiError(403, "FORBIDDEN", "This quiz is not assigned to you.");
+      }
 
-    // A quiz attempt implies an assignment; the admin queue/report read task_assignments.
-    if (task) {
-      await this.db
+      const quiz = await txRepo.getQuizByTaskId(params.taskId, false);
+      if (!quiz) throw new ApiError(404, "NOT_FOUND", "Quiz not found for this task");
+
+      // Row-level lock inside transaction prevents concurrent double-scoring / double-submit races.
+      const [existingResp] = await txRepo.db
+        .select()
+        .from(schema.quizResponses)
+        .where(
+          and(
+            eq(schema.quizResponses.taskId, params.taskId),
+            eq(schema.quizResponses.participantId, params.participantId)
+          )
+        )
+        .for("update");
+      if (!existingResp) {
+        throw new ApiError(
+          409,
+          "QUIZ_NOT_STARTED",
+          "Quiz attempt was not started. Please open the quiz before submitting."
+        );
+      }
+      if (existingResp.isCompleted) {
+        throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
+      }
+
+      const now = new Date();
+
+      // Enforce deadline + grace (honoring active extension).
+      const [activeExt] = await txRepo.db
+        .select({ newDeadline: schema.extensions.newDeadline })
+        .from(schema.extensions)
+        .where(
+          and(
+            eq(schema.extensions.taskId, params.taskId),
+            eq(schema.extensions.participantId, params.participantId),
+            isNull(schema.extensions.revokedAt)
+          )
+        )
+        .limit(1);
+      const [assignment] = await txRepo.db
+        .select({ effectiveDeadlineAt: schema.taskAssignments.effectiveDeadlineAt })
+        .from(schema.taskAssignments)
+        .where(
+          and(
+            eq(schema.taskAssignments.taskId, params.taskId),
+            eq(schema.taskAssignments.participantId, params.participantId)
+          )
+        );
+      const effectiveDeadlineMs = activeExt?.newDeadline
+        ? activeExt.newDeadline.getTime()
+        : assignment?.effectiveDeadlineAt
+        ? assignment.effectiveDeadlineAt.getTime()
+        : new Date(task.deadline).getTime();
+      const closesAtMs = effectiveDeadlineMs + (task.graceMinutes ?? 0) * 60_000;
+      if (now.getTime() > closesAtMs) {
+        throw new ApiError(409, "DEADLINE_PASSED", "The deadline for this quiz has passed.");
+      }
+
+      // Enforce server-persisted timer strictly from the locked draft row.
+      const effectiveStartedAt = existingResp.startedAt;
+      const maxAllowedMs =
+        effectiveStartedAt.getTime() + quiz.durationMinutes * 60_000 + QUIZ_TIMER_BUFFER_MS;
+      if (now.getTime() > maxAllowedMs) {
+        throw new ApiError(
+          409,
+          "QUIZ_TIME_EXPIRED",
+          "The quiz timer has expired. Late quiz submissions are not accepted."
+        );
+      }
+
+      const scored = scoreQuizAttempt(quiz.questions, params.answers);
+      const normalizedAnswers: Record<string, number[]> = {};
+      for (const entry of scored.answers) {
+        normalizedAnswers[entry.questionId] = entry.selectedIndices;
+      }
+
+      const responseId = existingResp.id;
+      const [completedRow] = await txRepo.db
+        .update(schema.quizResponses)
+        .set({
+          answers: normalizedAnswers,
+          score: scored.score,
+          submittedAt: now,
+          isCompleted: true,
+        })
+        .where(
+          and(
+            eq(schema.quizResponses.id, existingResp.id),
+            eq(schema.quizResponses.isCompleted, false)
+          )
+        )
+        .returning({ id: schema.quizResponses.id });
+      if (!completedRow) {
+        throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
+      }
+
+      // A quiz attempt implies an assignment; the admin queue/report read task_assignments.
+      await txRepo.db
         .insert(schema.taskAssignments)
         .values({
           taskId: params.taskId,
           participantId: params.participantId,
-          effectiveDeadlineAt: new Date(task.deadline),
+          effectiveDeadlineAt: new Date(effectiveDeadlineMs),
         })
         .onConflictDoNothing();
-    }
 
-    // Write to submissions table with auto-approval
-    const submissionId = `sub-${params.taskId}-${params.participantId}`; const policySnapshot = {
-      deadline: now.toISOString(),
-      graceMinutes: 0,
-      penaltyRate: 0,
-      penaltyCap: 0,
-      maxPoints: totalMax,
-      cutoffDays: 0,
-      correctionWindowDays: 0,
-    };
+      let subDetail: SubmissionDetail | null = null;
+      if (task.type === "quiz") {
+        const submissionId = `sub-${params.taskId}-${params.participantId}`;
+        const policySnapshot: PolicySnapshot = {
+          deadline: new Date(effectiveDeadlineMs).toISOString(),
+          graceMinutes: task.graceMinutes,
+          penaltyRate: task.penaltyRate,
+          penaltyCap: task.penaltyCap,
+          maxPoints: scored.maxQuizPoints,
+          cutoffDays: task.cutoffDays,
+          correctionWindowDays: task.correctionWindowDays,
+        };
 
-    await this.db
-      .insert(schema.submissions)
-      .values({
-        id: submissionId,
-        taskId: params.taskId,
-        participantId: params.participantId,
-        driveLink: `in-site-quiz://${quiz.id}/${responseId}`,
-        linkKey: `quiz-${quiz.id}`,
-        submittedAt: now,
-        firstSubmittedAt: now,
-        versionNo: 1,
-        rev: 1,
-        isLate: false,
-        penaltyDays: 0,
-        penaltyPoints: 0,
-        penaltyApplied: 0,
-        reviewStatus: "approved",
-        pointsAwarded: earnedScore,
-        finalPoints: earnedScore,
-        policySnapshot,
-      })
-      .onConflictDoUpdate({
-        target: [schema.submissions.taskId, schema.submissions.participantId],
-        set: {
-          pointsAwarded: earnedScore,
-          finalPoints: earnedScore,
-          reviewStatus: "approved",
-          updatedAt: now,
-        },
-      });
+        await txRepo.db
+          .insert(schema.submissions)
+          .values({
+            id: submissionId,
+            taskId: params.taskId,
+            participantId: params.participantId,
+            driveLink: `in-site-quiz://${quiz.id}/${responseId}`,
+            linkKey: `quiz-${quiz.id}`,
+            submittedAt: now,
+            firstSubmittedAt: now,
+            versionNo: 1,
+            rev: 1,
+            isLate: false,
+            penaltyDays: 0,
+            penaltyPoints: 0,
+            penaltyApplied: 0,
+            reviewStatus: "approved",
+            pointsAwarded: scored.score,
+            finalPoints: scored.score,
+            policySnapshot,
+          })
+          .onConflictDoUpdate({
+            target: [schema.submissions.taskId, schema.submissions.participantId],
+            set: {
+              pointsAwarded: scored.score,
+              finalPoints: scored.score,
+              reviewStatus: "approved",
+              updatedAt: now,
+            },
+          });
 
-    await this.recalculateTotalsAndRanks();
+        await txRepo.recalculateTotalsAndRanks();
+        subDetail = await txRepo.getById(submissionId, {
+          id: "system",
+          name: "System",
+          role: "super_admin",
+          email: "system@cap",
+        });
+      } else {
+        // Hybrid ("both"): do NOT create a fake approved in-site-quiz:// submission row or overwrite Drive proof.
+        const [existingSub] = await txRepo.db
+          .select()
+          .from(schema.submissions)
+          .where(
+            and(
+              eq(schema.submissions.taskId, params.taskId),
+              eq(schema.submissions.participantId, params.participantId)
+            )
+          )
+          .limit(1);
 
-    const subDetail = await this.getById(submissionId, { id: "system", name: "System", role: "super_admin", email: "system@cap" });
-    return { score: earnedScore, maxPoints: totalMax, submission: subDetail };
+        await txRepo.recalculateTotalsAndRanks();
+        if (existingSub) {
+          subDetail = await txRepo.getById(existingSub.id, {
+            id: "system",
+            name: "System",
+            role: "super_admin",
+            email: "system@cap",
+          });
+        }
+      }
+
+      return {
+        score: scored.score,
+        maxPoints: scored.maxQuizPoints,
+        correctCount: scored.correctCount,
+        totalQuestions: scored.totalQuestions,
+        submission: subDetail,
+      };
+    });
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -3995,6 +4731,7 @@ export class DrizzleRepository implements SubmissionsRepository {
       quote: t.quote,
       verifiedAchievement: t.verifiedAchievement,
       consentStatus: t.consentStatus,
+      consentRecordedAt: t.consentRecordedAt?.toISOString?.() ?? null,
       status: t.status,
       displayOrder: t.displayOrder,
       updatedAt: t.updatedAt.toISOString(),
@@ -4003,42 +4740,86 @@ export class DrizzleRepository implements SubmissionsRepository {
 
   public async saveTestimonial(item: Partial<TestimonialItem> & { id?: string }, actor: AdminUser): Promise<TestimonialItem> {
     const id = item.id || `testimonial-${Date.now()}`;
+    const [existing] = await this.db
+      .select()
+      .from(schema.testimonials)
+      .where(eq(schema.testimonials.id, id));
+
+    const nextConsent = (item.consentStatus ?? existing?.consentStatus ?? "granted") as
+      | "granted"
+      | "withdrawn";
+    let nextStatus = item.status ?? existing?.status ?? "draft";
+
+    // PRD 6.1 I / 6.2 H: withdrawing consent takes precedence and auto-hides the testimonial;
+    // block explicit publishing when consent is not granted (new row or already-withdrawn row).
+    const isWithdrawingConsent =
+      Boolean(existing) && existing.consentStatus === "granted" && nextConsent === "withdrawn";
+    if (nextConsent === "withdrawn") {
+      if (!isWithdrawingConsent && item.status === "published") {
+        throw new ApiError(
+          422,
+          "CONSENT_REQUIRED",
+          "Cannot publish a testimonial without granted consent."
+        );
+      }
+      nextStatus = "hidden";
+    } else if (nextStatus === "published" && nextConsent !== "granted") {
+      throw new ApiError(
+        422,
+        "CONSENT_REQUIRED",
+        "Cannot publish a testimonial unless consentStatus is 'granted'."
+      );
+    }
+
+    const consentRecordedAt =
+      item.consentRecordedAt
+        ? new Date(item.consentRecordedAt)
+        : existing && existing.consentStatus === nextConsent
+        ? existing.consentRecordedAt
+        : new Date();
+
+    const now = new Date();
     const [row] = await this.db
       .insert(schema.testimonials)
       .values({
         id,
-        participantName: item.participantName || "",
-        photoUrl: item.photoUrl,
-        photoAlt: item.photoAlt,
-        college: item.college,
-        year: item.year,
-        roleOrCohort: item.roleOrCohort,
-        sourceLabel: item.sourceLabel || "pilot",
-        quote: item.quote || "",
-        verifiedAchievement: item.verifiedAchievement,
-        consentStatus: item.consentStatus || "granted",
-        status: item.status || "draft",
-        displayOrder: item.displayOrder ?? 0,
+        participantName: item.participantName ?? existing?.participantName ?? "",
+        photoUrl: item.photoUrl ?? existing?.photoUrl ?? null,
+        photoAlt: item.photoAlt ?? existing?.photoAlt ?? null,
+        college: item.college ?? existing?.college ?? null,
+        year: item.year ?? existing?.year ?? null,
+        roleOrCohort: item.roleOrCohort ?? existing?.roleOrCohort ?? null,
+        sourceLabel: item.sourceLabel ?? existing?.sourceLabel ?? "pilot",
+        quote: item.quote ?? existing?.quote ?? "",
+        verifiedAchievement: item.verifiedAchievement ?? existing?.verifiedAchievement ?? null,
+        consentStatus: nextConsent,
+        consentRecordedAt,
+        status: nextStatus,
+        displayOrder: item.displayOrder ?? existing?.displayOrder ?? 0,
         updatedBy: actor.id,
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .onConflictDoUpdate({
         target: [schema.testimonials.id],
         set: {
-          participantName: item.participantName,
-          photoUrl: item.photoUrl,
-          photoAlt: item.photoAlt,
-          college: item.college,
-          year: item.year,
-          roleOrCohort: item.roleOrCohort,
-          sourceLabel: item.sourceLabel,
-          quote: item.quote,
-          verifiedAchievement: item.verifiedAchievement,
-          consentStatus: item.consentStatus,
-          status: item.status,
-          displayOrder: item.displayOrder,
+          participantName: item.participantName ?? existing?.participantName ?? "",
+          photoUrl: item.photoUrl !== undefined ? item.photoUrl : existing?.photoUrl ?? null,
+          photoAlt: item.photoAlt !== undefined ? item.photoAlt : existing?.photoAlt ?? null,
+          college: item.college !== undefined ? item.college : existing?.college ?? null,
+          year: item.year !== undefined ? item.year : existing?.year ?? null,
+          roleOrCohort: item.roleOrCohort !== undefined ? item.roleOrCohort : existing?.roleOrCohort ?? null,
+          sourceLabel: item.sourceLabel ?? existing?.sourceLabel ?? "pilot",
+          quote: item.quote ?? existing?.quote ?? "",
+          verifiedAchievement:
+            item.verifiedAchievement !== undefined
+              ? item.verifiedAchievement
+              : existing?.verifiedAchievement ?? null,
+          consentStatus: nextConsent,
+          consentRecordedAt,
+          status: nextStatus,
+          displayOrder: item.displayOrder ?? existing?.displayOrder ?? 0,
           updatedBy: actor.id,
-          updatedAt: new Date(),
+          updatedAt: now,
         },
       })
       .returning();
@@ -4055,6 +4836,7 @@ export class DrizzleRepository implements SubmissionsRepository {
       quote: row.quote,
       verifiedAchievement: row.verifiedAchievement,
       consentStatus: row.consentStatus,
+      consentRecordedAt: row.consentRecordedAt?.toISOString?.() ?? null,
       status: row.status,
       displayOrder: row.displayOrder,
       updatedAt: row.updatedAt.toISOString(),

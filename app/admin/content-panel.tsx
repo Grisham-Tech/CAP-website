@@ -12,7 +12,7 @@ import type {
 import { request, formatDateTime } from "./api-client";
 import styles from "./panels.module.css";
 
-type Props = { canManage: boolean };
+type Props = { canManage: boolean; canEditDraft?: boolean };
 
 type Tab = "faqs" | "benefits" | "program-info" | "milestones" | "testimonials" | "announcements";
 
@@ -56,8 +56,10 @@ type ContentForm = {
   roleOrCohort: string;
   sourceLabel: string;
   photoUrl: string;
+  photoAlt: string;
   verifiedAchievement: string;
   consentStatus: string;
+  consentRecordedAt: string;
   body: string;
   publishFrom: string;
   publishTo: string;
@@ -86,8 +88,10 @@ const emptyForm: ContentForm = {
   roleOrCohort: "",
   sourceLabel: "alumni",
   photoUrl: "",
+  photoAlt: "",
   verifiedAchievement: "",
   consentStatus: "granted",
+  consentRecordedAt: "",
   body: "",
   publishFrom: "",
   publishTo: "",
@@ -105,8 +109,12 @@ const toDateInput = (value: string | null | undefined) => {
 };
 const toIso = (value: string) => (value ? new Date(value).toISOString() : null);
 
-export default function ContentPanel({ canManage }: Props) {
+export default function ContentPanel({ canManage, canEditDraft }: Props) {
+  const canWrite = canManage || Boolean(canEditDraft);
   const [tab, setTab] = useState<Tab>("faqs");
+  const [previewItem, setPreviewItem] = useState<
+    FaqItem | BenefitItem | MilestoneItem | TestimonialItem | AnnouncementItem | null
+  >(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -212,8 +220,10 @@ export default function ContentPanel({ canManage }: Props) {
         roleOrCohort: testimonial.roleOrCohort ?? "",
         sourceLabel: testimonial.sourceLabel,
         photoUrl: testimonial.photoUrl ?? "",
+        photoAlt: testimonial.photoAlt ?? "",
         verifiedAchievement: testimonial.verifiedAchievement ?? "",
         consentStatus: testimonial.consentStatus,
+        consentRecordedAt: toDateInput(testimonial.consentRecordedAt),
         displayOrder: String(testimonial.displayOrder),
         status: testimonial.status,
       });
@@ -247,7 +257,7 @@ export default function ContentPanel({ canManage }: Props) {
           question: form.question,
           answer: form.answer,
           displayOrder,
-          status: form.status,
+          status: canManage ? form.status : "draft",
           requiresConfirmation: form.requiresConfirmation,
         };
       case "benefits":
@@ -257,7 +267,7 @@ export default function ContentPanel({ canManage }: Props) {
           icon: form.icon,
           tier: form.tier,
           displayOrder,
-          status: form.status,
+          status: canManage ? form.status : "draft",
           requiresConfirmation: form.requiresConfirmation,
         };
       case "milestones":
@@ -268,12 +278,13 @@ export default function ContentPanel({ canManage }: Props) {
           endDate: toIso(form.endDate),
           isPeak: form.isPeak,
           displayOrder,
-          status: form.status,
+          status: canManage ? form.status : "draft",
         };
       case "testimonials":
         return {
           participantName: form.participantName,
           photoUrl: form.photoUrl || null,
+          photoAlt: form.photoAlt || null,
           college: form.college || null,
           year: form.year || null,
           roleOrCohort: form.roleOrCohort || null,
@@ -281,14 +292,20 @@ export default function ContentPanel({ canManage }: Props) {
           quote: form.quote,
           verifiedAchievement: form.verifiedAchievement || null,
           consentStatus: form.consentStatus,
+          consentRecordedAt: toIso(form.consentRecordedAt),
           displayOrder,
-          status: form.status,
+          status:
+            form.consentStatus === "withdrawn"
+              ? "hidden"
+              : canManage
+              ? form.status
+              : "draft",
         };
       default:
         return {
           title: form.title,
           body: form.body,
-          status: form.status,
+          status: canManage ? form.status : "draft",
           publishFrom: toIso(form.publishFrom),
           publishTo: toIso(form.publishTo),
         };
@@ -341,11 +358,19 @@ export default function ContentPanel({ canManage }: Props) {
   const saveProgramInfo = async (key: string) => {
     const edit = programEdits[key];
     if (!edit) return;
+    if (!canManage && edit.status === "confirmed") {
+      setError("Confirmed program info can only be edited by a Super Admin.");
+      return;
+    }
     setError(null);
     try {
       await request("/api/admin/content/program-info", {
         method: "PATCH",
-        body: JSON.stringify({ key, value: edit.value, status: edit.status }),
+        body: JSON.stringify({
+          key,
+          value: edit.value,
+          status: canManage ? edit.status : "placeholder",
+        }),
       });
       setNotice(`${key} saved.`);
       await load();
@@ -366,8 +391,11 @@ export default function ContentPanel({ canManage }: Props) {
 
   const renderActions = (item: FaqItem | BenefitItem | MilestoneItem | TestimonialItem | AnnouncementItem) => (
     <div className={styles.rowActions}>
+      <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => setPreviewItem(item)}>
+        Preview
+      </button>
       <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => openEdit(item)}>
-        Edit
+        {canWrite ? "Edit" : "View"}
       </button>
       {canManage && item.status !== "published" && (
         <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => void quickStatus(item.id, "published")}>
@@ -403,7 +431,7 @@ export default function ContentPanel({ canManage }: Props) {
             <h2>Content</h2>
             <p>No-code CMS. Only published items appear on the public site.</p>
           </div>
-          {canManage && tab !== "program-info" && (
+          {canWrite && tab !== "program-info" && (
             <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} onClick={openCreate}>
               + New {tab === "faqs" ? "FAQ" : tab === "benefits" ? "benefit" : tab === "milestones" ? "milestone" : tab === "testimonials" ? "testimonial" : "announcement"}
             </button>
@@ -635,6 +663,7 @@ export default function ContentPanel({ canManage }: Props) {
                           className={styles.input}
                           style={{ width: "100%", minWidth: 220 }}
                           value={programEdits[key].value}
+                          disabled={!canWrite || (!canManage && programEdits[key].status === "confirmed")}
                           onChange={(event) =>
                             setProgramEdits((current) => ({
                               ...current,
@@ -647,6 +676,7 @@ export default function ContentPanel({ canManage }: Props) {
                         <select
                           className={styles.select}
                           value={programEdits[key].status}
+                          disabled={!canManage}
                           onChange={(event) =>
                             setProgramEdits((current) => ({
                               ...current,
@@ -662,7 +692,7 @@ export default function ContentPanel({ canManage }: Props) {
                         <button
                           type="button"
                           className={`${styles.btn} ${styles.btnSmall} ${styles.btnPrimary}`}
-                          disabled={!canManage}
+                          disabled={!canWrite || (!canManage && programEdits[key].status === "confirmed")}
                           onClick={() => void saveProgramInfo(key)}
                         >
                           Save
@@ -688,8 +718,14 @@ export default function ContentPanel({ canManage }: Props) {
           <div className={styles.modal}>
             <div className={styles.modalHead}>
               <div>
-                <h3>{creating ? "New content" : "Edit content"}</h3>
-                <p>{canManage ? "Publishing is audited." : "You have view-only access."}</p>
+                <h3>{creating ? "New content" : canWrite ? "Edit content" : "View content"}</h3>
+                <p>
+                  {canManage
+                    ? "Publishing is audited."
+                    : canWrite
+                    ? "Reviewer mode: changes are saved as drafts for Super Admin approval."
+                    : "You have view-only access."}
+                </p>
               </div>
               <button type="button" className={styles.modalClose} onClick={closeModal} aria-label="Close">
                 ×
@@ -711,7 +747,7 @@ export default function ContentPanel({ canManage }: Props) {
                     </div>
                     <div className={styles.field}>
                       <label>Status</label>
-                      <select className={styles.select} value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                      <select className={styles.select} value={canManage ? form.status : "draft"} disabled={!canManage} onChange={(e) => setForm({ ...form, status: e.target.value })}>
                         {["draft", "published", "hidden"].map((status) => (
                           <option key={status} value={status}>
                             {status}
@@ -766,7 +802,7 @@ export default function ContentPanel({ canManage }: Props) {
                     </div>
                     <div className={styles.field}>
                       <label>Status</label>
-                      <select className={styles.select} value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                      <select className={styles.select} value={canManage ? form.status : "draft"} disabled={!canManage} onChange={(e) => setForm({ ...form, status: e.target.value })}>
                         {["draft", "published", "hidden"].map((status) => (
                           <option key={status} value={status}>
                             {status}
@@ -783,6 +819,14 @@ export default function ContentPanel({ canManage }: Props) {
                     <label>Description</label>
                     <textarea className={styles.textarea} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
                   </div>
+                  <label className={styles.hint} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={form.requiresConfirmation}
+                      onChange={(e) => setForm({ ...form, requiresConfirmation: e.target.checked })}
+                    />
+                    Requires Super Admin confirmation before publishing
+                  </label>
                 </>
               )}
 
@@ -807,7 +851,7 @@ export default function ContentPanel({ canManage }: Props) {
                     </div>
                     <div className={styles.field}>
                       <label>Status</label>
-                      <select className={styles.select} value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                      <select className={styles.select} value={canManage ? form.status : "draft"} disabled={!canManage} onChange={(e) => setForm({ ...form, status: e.target.value })}>
                         {["draft", "published", "hidden"].map((status) => (
                           <option key={status} value={status}>
                             {status}
@@ -846,16 +890,45 @@ export default function ContentPanel({ canManage }: Props) {
                     </div>
                     <div className={styles.field}>
                       <label>Consent</label>
-                      <select className={styles.select} value={form.consentStatus} onChange={(e) => setForm({ ...form, consentStatus: e.target.value })}>
+                      <select
+                        className={styles.select}
+                        value={form.consentStatus}
+                        onChange={(e) => {
+                          const nextConsent = e.target.value;
+                          setForm({
+                            ...form,
+                            consentStatus: nextConsent,
+                            status: nextConsent === "withdrawn" ? "hidden" : form.status,
+                          });
+                        }}
+                      >
                         <option value="granted">granted</option>
                         <option value="withdrawn">withdrawn</option>
                       </select>
                     </div>
                     <div className={styles.field}>
+                      <label>Consent recorded at</label>
+                      <input
+                        type="datetime-local"
+                        className={styles.input}
+                        value={form.consentRecordedAt}
+                        onChange={(e) => setForm({ ...form, consentRecordedAt: e.target.value })}
+                      />
+                    </div>
+                    <div className={styles.field}>
                       <label>Status</label>
-                      <select className={styles.select} value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                      <select
+                        className={styles.select}
+                        value={form.consentStatus === "withdrawn" ? "hidden" : canManage ? form.status : "draft"}
+                        disabled={!canManage || form.consentStatus === "withdrawn"}
+                        onChange={(e) => setForm({ ...form, status: e.target.value })}
+                      >
                         {["draft", "published", "hidden"].map((status) => (
-                          <option key={status} value={status}>
+                          <option
+                            key={status}
+                            value={status}
+                            disabled={status === "published" && form.consentStatus !== "granted"}
+                          >
                             {status}
                           </option>
                         ))}
@@ -876,6 +949,15 @@ export default function ContentPanel({ canManage }: Props) {
                     <div className={styles.field}>
                       <label>Photo URL</label>
                       <input className={styles.input} value={form.photoUrl} onChange={(e) => setForm({ ...form, photoUrl: e.target.value })} />
+                    </div>
+                    <div className={styles.field}>
+                      <label>Photo alt text</label>
+                      <input
+                        className={styles.input}
+                        value={form.photoAlt}
+                        onChange={(e) => setForm({ ...form, photoAlt: e.target.value })}
+                        placeholder="Describe photo for accessibility…"
+                      />
                     </div>
                     <div className={styles.field}>
                       <label>Display order</label>
@@ -906,7 +988,7 @@ export default function ContentPanel({ canManage }: Props) {
                     </div>
                     <div className={styles.field}>
                       <label>Status</label>
-                      <select className={styles.select} value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                      <select className={styles.select} value={canManage ? form.status : "draft"} disabled={!canManage} onChange={(e) => setForm({ ...form, status: e.target.value })}>
                         {["draft", "published", "archived"].map((status) => (
                           <option key={status} value={status}>
                             {status}
@@ -944,8 +1026,82 @@ export default function ContentPanel({ canManage }: Props) {
               <button type="button" className={styles.btn} onClick={closeModal}>
                 Cancel
               </button>
-              <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} disabled={saving || !canManage} onClick={() => void save()}>
-                {saving ? "Saving…" : "Save"}
+              <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} disabled={saving || !canWrite} onClick={() => void save()}>
+                {saving ? "Saving…" : canManage ? "Save" : "Save draft"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {previewItem && (
+        <div className={styles.modalOverlay} role="dialog" aria-modal="true" aria-label="Content preview">
+          <div className={styles.modal} style={{ width: "min(620px, 95vw)" }}>
+            <div className={styles.modalHead}>
+              <div>
+                <h3>Public Preview</h3>
+                <p>Status: {previewItem.status}</p>
+              </div>
+              <button type="button" className={styles.modalClose} onClick={() => setPreviewItem(null)} aria-label="Close">
+                ×
+              </button>
+            </div>
+            <div className={styles.modalBody}>
+              {"question" in previewItem && (
+                <div>
+                  <span className={styles.badge}>{previewItem.group}</span>
+                  <h4 style={{ margin: "8px 0 6px" }}>{previewItem.question}</h4>
+                  <p style={{ margin: 0, lineHeight: 1.5 }}>{previewItem.answer}</p>
+                </div>
+              )}
+              {"description" in previewItem && (
+                <div>
+                  <span className={styles.badge}>{previewItem.tier.replace(/_/g, " ")}</span>
+                  <h4 style={{ margin: "8px 0 6px" }}>{previewItem.title}</h4>
+                  <p style={{ margin: 0, lineHeight: 1.5 }}>{previewItem.description}</p>
+                </div>
+              )}
+              {"phase" in previewItem && (
+                <div>
+                  <span className={styles.badge}>{previewItem.phase}{previewItem.isPeak ? " · Peak week" : ""}</span>
+                  <h4 style={{ margin: "8px 0 6px" }}>{previewItem.label}</h4>
+                  <p className={styles.hint}>
+                    {previewItem.startDate ? formatDateTime(previewItem.startDate) : "TBD"} –{" "}
+                    {previewItem.endDate ? formatDateTime(previewItem.endDate) : "TBD"}
+                  </p>
+                </div>
+              )}
+              {"quote" in previewItem && (
+                <div>
+                  <blockquote style={{ margin: "0 0 8px", fontStyle: "italic", fontSize: 15 }}>
+                    &ldquo;{previewItem.quote}&rdquo;
+                  </blockquote>
+                  <strong>{previewItem.participantName}</strong>
+                  <div className={styles.hint}>
+                    {[previewItem.roleOrCohort, previewItem.college, previewItem.year, previewItem.sourceLabel.replace(/_/g, " ")]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                  <div className={styles.hint} style={{ marginTop: 4 }}>
+                    Consent: {previewItem.consentStatus}
+                    {previewItem.consentRecordedAt ? ` (recorded ${formatDateTime(previewItem.consentRecordedAt)})` : ""}
+                  </div>
+                </div>
+              )}
+              {"body" in previewItem && (
+                <div>
+                  <h4 style={{ margin: "0 0 6px" }}>{previewItem.title}</h4>
+                  <p style={{ margin: 0, lineHeight: 1.5 }}>{previewItem.body}</p>
+                  <div className={styles.hint} style={{ marginTop: 8 }}>
+                    Window: {previewItem.publishFrom ? formatDateTime(previewItem.publishFrom) : "Immediately"} →{" "}
+                    {previewItem.publishTo ? formatDateTime(previewItem.publishTo) : "Open-ended"}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className={styles.modalFoot}>
+              <button type="button" className={styles.btn} onClick={() => setPreviewItem(null)}>
+                Close Preview
               </button>
             </div>
           </div>

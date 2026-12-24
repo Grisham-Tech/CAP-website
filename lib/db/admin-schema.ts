@@ -286,7 +286,7 @@ export const quizzes = capSchema.table(
     title: text("title").notNull(),
     description: text("description"),
     durationMinutes: integer("duration_minutes").notNull().default(15),
-    questions: jsonb("questions").notNull(), // Array of { id: string, question: string, options: string[], points: number, correctOptionIndex: number }
+    questions: jsonb("questions").notNull(), // Array of { id: string, question: string, options: string[], points: number, correctOptionIndices: number[] } (legacy correctOptionIndex fallback supported)
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [index("quizzes_task_idx").on(t.taskId)]
@@ -306,7 +306,7 @@ export const quizResponses = capSchema.table(
     participantId: varchar("participant_id", { length: 36 })
       .notNull()
       .references(() => participants.id),
-    answers: jsonb("answers").notNull(), // Record<string, number> - questionId -> selectedOptionIndex
+    answers: jsonb("answers").notNull(), // Record<string, number[]> - questionId -> selectedOptionIndices (legacy Record<string, number> supported on read)
     score: integer("score").notNull().default(0),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
     submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull(),

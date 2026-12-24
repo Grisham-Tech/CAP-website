@@ -34,6 +34,37 @@ export interface ListSubmissionsResult {
   };
 }
 
+export interface QuizAttemptSummary {
+  completed: boolean;
+  score: number;
+  maxQuizPoints: number;
+  correctCount: number;
+  totalQuestions: number;
+  submittedAt: string;
+  startedAt?: string;
+}
+
+export interface QuizSummaryAnswer {
+  questionId: string;
+  question: string;
+  options: string[];
+  selectedIndices: number[];
+  correctIndices: number[];
+  pointsEarned: number;
+  maxPoints: number;
+  isCorrect: boolean;
+}
+
+export interface QuizSummary {
+  quizTitle: string;
+  score: number;
+  maxQuizPoints: number;
+  correctCount: number;
+  totalQuestions: number;
+  submittedAt: string;
+  answers: QuizSummaryAnswer[];
+}
+
 export interface SubmissionDetail extends QueueRow {
   versions: {
     versionNo: number;
@@ -56,6 +87,7 @@ export interface SubmissionDetail extends QueueRow {
     canRevise: boolean;
     assignedReviewerName: string;
   };
+  quizSummary?: QuizSummary | null;
   duplicateNotice?: {
     otherParticipantId: string;
     otherParticipantName: string;
@@ -208,6 +240,9 @@ export interface RegisterParticipantInput {
   branch?: string | null;
   year?: string | null;
   phone?: string | null;
+  city?: string | null;
+  socialHandles?: Record<string, string> | null;
+  termsAccepted?: boolean;
 }
 
 export interface ParticipantTaskView {
@@ -228,6 +263,7 @@ export interface ParticipantTaskView {
     effectiveDeadline: string;
     history: Submission["history"];
   } | null;
+  quizAttempt: QuizAttemptSummary | null;
   timing: {
     isLate: boolean;
     badge: string;
@@ -275,6 +311,8 @@ export interface ListParticipantsQuery {
   branch?: string;
   year?: string;
   status?: string;
+  rankMin?: number;
+  rankMax?: number;
   /** Exact match on the number of approved submissions. */
   tasksCompleted?: number;
   /** Exact match on the number of approved late submissions. */
@@ -333,6 +371,13 @@ export interface CreateParticipantParams {
   userId?: string | null;
 }
 
+export interface TaskReportQuery {
+  status?: string;
+  college?: string;
+  reviewerId?: string;
+  timing?: "on_time" | "late" | "missing";
+}
+
 export interface TaskReport {
   taskId: string;
   taskTitle: string;
@@ -347,6 +392,84 @@ export interface TaskReport {
     missing: number;
   };
   participants: QueueRow[];
+  filters?: {
+    colleges: string[];
+    reviewers: Pick<AdminUser, "id" | "name" | "role">[];
+  };
+}
+
+export interface ExtensionItem {
+  id: string;
+  taskId: string;
+  taskTitle?: string;
+  participantId: string;
+  participantName?: string;
+  groupLabel?: string | null;
+  originalDeadline: string;
+  newDeadline: string;
+  reason: string;
+  grantedBy: string;
+  grantedAt: string;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  entity: string;
+  entityId: string;
+  action: string;
+  oldValue?: unknown;
+  newValue?: unknown;
+  reason?: string | null;
+  changedBy: string;
+  requestId?: string | null;
+  timestamp: string;
+}
+
+export interface ListAuditLogsQuery {
+  entity?: string;
+  action?: string;
+  changedBy?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ListAuditLogsResult {
+  logs: AuditLogEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface RetroactiveTaskPatch {
+  deadline?: string;
+  graceMinutes?: number;
+  penaltyRate?: number;
+  penaltyCap?: number;
+  cutoffDays?: number;
+}
+
+export interface RetroactiveSubmissionImpact {
+  submissionId: string;
+  participantId: string;
+  participantName: string;
+  oldPenaltyPoints: number;
+  newPenaltyPoints: number;
+  oldFinalPoints: number | null;
+  newFinalPoints: number | null;
+}
+
+export interface RetroactiveTaskPreview {
+  taskId: string;
+  taskTitle: string;
+  affectedCount: number;
+  impacts: RetroactiveSubmissionImpact[];
+}
+
+export interface RetroactiveTaskApplyResult extends RetroactiveTaskPreview {
+  applied: boolean;
+  recalculatedParticipants: boolean;
 }
 
 export interface CreateTaskParams {
@@ -371,6 +494,8 @@ export interface QuizQuestion {
   question: string;
   options: string[];
   points: number;
+  correctOptionIndices?: number[];
+  /** @deprecated Legacy single-answer fallback for previously seeded quizzes. */
   correctOptionIndex?: number;
 }
 
@@ -384,11 +509,25 @@ export interface QuizDetail {
   createdAt: string;
 }
 
+export interface StartQuizResult {
+  quiz: QuizDetail;
+  startedAt: string;
+  expiresAt: string;
+}
+
 export interface SubmitQuizParams {
   taskId: string;
   participantId: string;
-  answers: Record<string, number>;
-  startedAt: string;
+  answers: Record<string, number[]>;
+  startedAt?: string;
+}
+
+export interface SubmitQuizResult {
+  score: number;
+  maxPoints: number;
+  correctCount: number;
+  totalQuestions: number;
+  submission: SubmissionDetail | null;
 }
 
 export interface SaveQuizParams {
@@ -460,6 +599,7 @@ export interface TestimonialItem {
   quote: string;
   verifiedAchievement?: string | null;
   consentStatus: "granted" | "withdrawn";
+  consentRecordedAt?: string | null;
   status: string;
   displayOrder: number;
   updatedAt: string;
@@ -497,6 +637,10 @@ export interface SubmissionsRepository {
   resubmit(params: ResubmitParams): Promise<SubmissionDetail>;
   grantExtension(params: GrantExtensionParams, actor: AdminUser): Promise<GrantExtensionResult>;
   revokeExtension(extensionId: string, actor: AdminUser): Promise<RevokeExtensionResult>;
+  listExtensions?(taskId?: string): Promise<ExtensionItem[]>;
+  listAuditLogs?(query: ListAuditLogsQuery, actor: AdminUser): Promise<ListAuditLogsResult>;
+  previewRetroactiveTaskUpdate?(taskId: string, patch: RetroactiveTaskPatch): Promise<RetroactiveTaskPreview>;
+  applyRetroactiveTaskUpdate?(taskId: string, patch: RetroactiveTaskPatch, reason: string, actor: AdminUser): Promise<RetroactiveTaskApplyResult>;
   recalculateTotalsAndRanks(): Promise<void>;
   getLeaderboard(options?: { publicView?: boolean }): Promise<LeaderboardResult>;
   freezeLeaderboard(reason: string, actor: AdminUser): Promise<LeaderboardStateInfo>;
@@ -528,7 +672,7 @@ export interface SubmissionsRepository {
   updateTask(id: string, patch: Partial<CreateTaskParams>, actor: AdminUser): Promise<Task>;
   duplicateTask(id: string, actor: AdminUser): Promise<Task>;
   deleteTask(id: string, actor: AdminUser): Promise<void>;
-  getTaskReport(taskId: string): Promise<TaskReport>;
+  getTaskReport(taskId: string, query?: TaskReportQuery): Promise<TaskReport>;
 
   // In-Site Quizzes (PRD 6.1 D)
   listQuizzes(): Promise<QuizDetail[]>;
@@ -536,9 +680,9 @@ export interface SubmissionsRepository {
   saveQuiz(params: SaveQuizParams, actor: AdminUser): Promise<QuizDetail>;
   deleteQuiz(id: string, actor: AdminUser): Promise<void>;
   getQuizByTaskId(taskId: string, sanitize?: boolean): Promise<QuizDetail | null>;
-  /** Validates that the quiz is open, the deadline has not passed, and the participant has not already attempted it. */
-  startQuiz(taskId: string, participantId: string): Promise<QuizDetail>;
-  submitQuiz(params: SubmitQuizParams): Promise<{ score: number; maxPoints: number; submission: SubmissionDetail }>;
+  /** Validates that the quiz is open, assigned, deadline has not passed, not already completed, and persists server-side startedAt. */
+  startQuiz(taskId: string, participantId: string): Promise<QuizDetail & { startedAt?: string; expiresAt?: string }>;
+  submitQuiz(params: SubmitQuizParams): Promise<SubmitQuizResult>;
 
   // No-Code Content Management (PRD 6.2 H)
   getPublicContent(): Promise<PublicContent>;

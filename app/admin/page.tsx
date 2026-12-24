@@ -10,11 +10,26 @@ const getInitialParam = (key: string, fallback: string = "") => {
   if (typeof window === "undefined") return fallback;
   return new URLSearchParams(window.location.search).get(key) || fallback;
 };
-import type { BulkApproveResult, LeaderboardResult } from "@/lib/repositories/types";
+import type { BulkApproveResult, LeaderboardResult, QuizSummary } from "@/lib/repositories/types";
 import styles from "./admin.module.css";
 import ParticipantsPanel from "./participants-panel";
 import TasksPanel from "./tasks-panel";
 import ContentPanel from "./content-panel";
+import AuditLogPanel from "./audit-log-panel";
+
+function getDrivePreviewUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i) || url.match(/[?&]id=([^&#]+)/i);
+  if (match && match[1]) {
+    return `https://drive.google.com/file/d/${match[1]}/preview`;
+  }
+  return null;
+}
+
+function looksNonPublicDriveLink(url: string | null | undefined): boolean {
+  if (!url || url.startsWith("in-site-quiz://")) return false;
+  return !/drive\.google\.com|docs\.google\.com|photos\.google\.com/i.test(url) || /\/my-drive|\/folders\/|authuser=/i.test(url);
+}
 
 type QueueResponse = {
   submissions: QueueRow[];
@@ -55,6 +70,7 @@ type Detail = QueueRow & {
     canRevise: boolean;
     assignedReviewerName: string;
   };
+  quizSummary?: QuizSummary | null;
   duplicateNotice?: {
     otherParticipantId: string;
     otherParticipantName: string;
@@ -64,8 +80,6 @@ type Detail = QueueRow & {
     rejectionsCount: number;
   };
 };
-
-type Persona = "admin-r" | "admin-a" | "admin-s" | "admin-v";
 
 export type AdminTeamUser = {
   id: string;
@@ -136,7 +150,7 @@ export default function AdminPage() {
   const [section, setSection] = useState("Submissions");
 
   // Filter state (URL-synced)
-  const [taskId, setTaskId] = useState(() => getInitialParam("task", "task-poster"));
+  const [taskId, setTaskId] = useState(() => getInitialParam("task", "all"));
   const [status, setStatus] = useState(() => getInitialParam("status", "all"));
   const [search, setSearch] = useState(() => getInitialParam("q", ""));
   const [reviewer, setReviewer] = useState(() => getInitialParam("reviewer", ""));
@@ -151,15 +165,13 @@ export default function AdminPage() {
   });
 
   // Review Form & Decision inputs
-  const [persona] = useState<Persona>("admin-s");
   const [points, setPoints] = useState("90");
   const [reason, setReason] = useState("");
 
   // Re-authentication modal state (preserves form feedback & points across session timeout)
   const [reauthOpen, setReauthOpen] = useState(false);
-  const [pendingRetry, setPendingRetry] = useState<(() => Promise<void>) | null>(null);
-  const [reauthError, setReauthError] = useState<string | null>(null);
-  const [reauthing, setReauthing] = useState(false);
+  const [, setPendingRetry] = useState<(() => Promise<void>) | null>(null);
+  const [reauthError] = useState<string | null>(null);
 
   // Keyboard navigation
   const [focusedRowIndex, setFocusedRowIndex] = useState(-1);
@@ -222,11 +234,12 @@ export default function AdminPage() {
     role: string;
   } | null>(null);
 
-  const isViewer = sessionUser ? sessionUser.role === "viewer" : persona === "admin-v";
+  const isViewer = sessionUser?.role === "viewer";
+  const isReviewer = sessionUser?.role === "reviewer";
+  const isSuperAdmin = sessionUser?.role === "super_admin";
 
-  const isSuperAdmin =
-    (sessionUser && sessionUser.role === "super_admin") ||
-    (!sessionUser && persona === "admin-s");
+  const [showQuizAnswers, setShowQuizAnswers] = useState(false);
+  const [showDrivePreview, setShowDrivePreview] = useState(false);
 
   const availableTabs = useMemo(() => {
     const base: [string, string][] = [
@@ -236,11 +249,14 @@ export default function AdminPage() {
       ["↗", "Leaderboard"],
       ["▤", "Content"],
     ];
+    if (isSuperAdmin || isReviewer) {
+      base.push(["🗒", "Audit Log"]);
+    }
     if (isSuperAdmin) {
       base.push(["👥", "Team & Access"]);
     }
     return base;
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, isReviewer]);
 
   // Team & Access state (Super Admin exclusive)
   const [teamUsers, setTeamUsers] = useState<AdminTeamUser[]>([]);
@@ -248,7 +264,7 @@ export default function AdminPage() {
   const [teamError, setTeamError] = useState<string | null>(null);
   const [newMemberName, setNewMemberName] = useState("");
   const [newMemberEmail, setNewMemberEmail] = useState("");
-  const [newMemberRole, setNewMemberRole] = useState<"reviewer" | "viewer">("reviewer");
+  const [newMemberRole, setNewMemberRole] = useState<"reviewer" | "viewer" | "super_admin">("reviewer");
   const [addingMember, setAddingMember] = useState(false);
   const [actingUserId, setActingUserId] = useState<string | null>(null);
 
@@ -389,8 +405,14 @@ export default function AdminPage() {
       });
       setNewMemberName("");
       setNewMemberEmail("");
+      const roleLabel =
+        newMemberRole === "super_admin"
+          ? "Super Admin"
+          : newMemberRole === "reviewer"
+          ? "Reviewer"
+          : "Viewer";
       setNotice(
-        `Allowlisted ${trimmedEmail} as ${newMemberRole === "reviewer" ? "Reviewer" : "Viewer"}. They can now sign in with Google.`
+        `Allowlisted ${trimmedEmail} as ${roleLabel}. They can now sign in with Google.`
       );
       await loadTeamUsers();
     } catch (err: unknown) {
@@ -614,11 +636,19 @@ export default function AdminPage() {
 
   const claim = async () => {
     if (!selected?.id || isMobile) return;
+    if (!sessionUser?.id) {
+      setNotice("Session expired. Please sign in again.");
+      return;
+    }
     setActing(true);
     try {
       const result = await request<Detail>(`/api/admin/submissions/${selected.id}/assign`, {
         method: "POST",
-        body: JSON.stringify({ reviewerId: persona, expectedRev: selected.rev, requestId: crypto.randomUUID() }),
+        body: JSON.stringify({
+          reviewerId: sessionUser.id,
+          expectedRev: selected.rev,
+          requestId: crypto.randomUUID(),
+        }),
       });
       setSelected(result);
       setNotice("Assigned to you.");
@@ -740,7 +770,7 @@ export default function AdminPage() {
         .map((r) => ({
           id: r.id!,
           expectedRev: r.rev,
-          pointsAwarded: bulkMode === "fixed" ? Number(bulkFixedPoints) : r.task.maxPoints,
+          ...(bulkMode === "fixed" ? { pointsAwarded: Number(bulkFixedPoints) } : {}),
         }));
 
       const res = await request<BulkApproveResult>("/api/admin/submissions/bulk-approve", {
@@ -882,6 +912,23 @@ export default function AdminPage() {
     }
   };
 
+  const triggerRecalculate = async () => {
+    setActing(true);
+    try {
+      const res = await request<{ ok: boolean; leaderboard: LeaderboardResult }>(
+        "/api/admin/leaderboard/recalculate",
+        { method: "POST" }
+      );
+      if (res.leaderboard) setLeaderboard(res.leaderboard);
+      setNotice("Totals and leaderboard rankings recalculated.");
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not recalculate leaderboard.");
+    } finally {
+      setActing(false);
+    }
+  };
+
   const submitScoreAdjustment = async () => {
     if (!adjParticipantId || !adjPointsDelta) {
       setNotice("Provide participant and non-zero points delta.");
@@ -892,6 +939,10 @@ export default function AdminPage() {
       setNotice("Points delta must be a non-zero integer.");
       return;
     }
+    if (adjReason.trim().length < 10) {
+      setNotice("Audit reason is mandatory and must be at least 10 characters.");
+      return;
+    }
     setActing(true);
     try {
       await request("/api/admin/score-adjustments", {
@@ -899,7 +950,7 @@ export default function AdminPage() {
         body: JSON.stringify({
           participantId: adjParticipantId,
           pointsDelta: delta,
-          reason: adjReason.trim() || undefined,
+          reason: adjReason.trim(),
         }),
       });
       setAdjustmentModal(false);
@@ -1045,13 +1096,7 @@ export default function AdminPage() {
             <strong>
               {sessionUser
                 ? `${sessionUser.name} (${sessionUser.role === "super_admin" ? "Super Admin" : sessionUser.role === "reviewer" ? "Reviewer" : "Viewer"})`
-                : persona === "admin-s"
-                ? "Super Admin"
-                : persona === "admin-v"
-                ? "Viewer"
-                : persona === "admin-r"
-                ? "R. Verma"
-                : "A. Gupta"}
+                : "Not signed in"}
             </strong>
             {sessionUser?.email && (
               <small style={{ display: "block", color: "#88949d", fontSize: 9, marginTop: 2, wordBreak: "break-all" }}>
@@ -1098,8 +1143,15 @@ export default function AdminPage() {
                       : "Live competition rankings recalculating in real-time under Section 11 tie-breaking rules."}
                   </p>
                 </div>
-                {!isViewer && persona === "admin-s" && (
+                {!isViewer && isSuperAdmin && (
                   <div className={styles.leaderboardActions}>
+                    <button
+                      className={styles.actionBtnSecondary}
+                      onClick={() => void triggerRecalculate()}
+                      disabled={acting}
+                    >
+                      Recalculate
+                    </button>
                     {leaderboard?.state.status === "live" ? (
                       <button
                         className={styles.actionBtnSecondary}
@@ -1216,11 +1268,11 @@ export default function AdminPage() {
                         />
                       </label>
                       <label className={styles.inputLabel}>
-                        Audit Reason <span>Optional</span>
+                        Audit Reason <span>Mandatory (minimum 10 characters)</span>
                         <textarea
                           value={adjReason}
                           onChange={(e) => setAdjReason(e.target.value)}
-                          placeholder="Optional reason for manual adjustment (stored in audit log)…"
+                          placeholder="Mandatory reason for manual adjustment (min 10 chars, stored in audit log)…"
                         />
                       </label>
                     </div>
@@ -1230,7 +1282,7 @@ export default function AdminPage() {
                       </button>
                       <button
                         className={styles.actionBtnPrimary}
-                        disabled={acting || !adjParticipantId || !adjPointsDelta}
+                        disabled={acting || !adjParticipantId || !adjPointsDelta || adjReason.trim().length < 10}
                         onClick={() => void submitScoreAdjustment()}
                       >
                         {acting ? "Applying…" : "Apply Adjustment"}
@@ -1419,8 +1471,11 @@ export default function AdminPage() {
                       id="team-member-role"
                       className={styles.teamSelect}
                       value={newMemberRole}
-                      onChange={(e) => setNewMemberRole(e.target.value as "reviewer" | "viewer")}
+                      onChange={(e) =>
+                        setNewMemberRole(e.target.value as "reviewer" | "viewer" | "super_admin")
+                      }
                     >
+                      <option value="super_admin">Super Admin (Full Control)</option>
                       <option value="reviewer">Reviewer (Decide & Score)</option>
                       <option value="viewer">Viewer (Read-only)</option>
                     </select>
@@ -1553,7 +1608,9 @@ export default function AdminPage() {
           ) : section === "Task Store" ? (
             <TasksPanel canManage={isSuperAdmin} />
           ) : section === "Content" ? (
-            <ContentPanel canManage={isSuperAdmin} />
+            <ContentPanel canManage={isSuperAdmin} canEditDraft={isSuperAdmin || isReviewer} />
+          ) : section === "Audit Log" ? (
+            <AuditLogPanel isSuperAdmin={isSuperAdmin} />
           ) : section !== "Submissions" ? (
             <div className={styles.placeholder}>
               <span>◌</span>
@@ -1576,7 +1633,13 @@ export default function AdminPage() {
 
               <div className={styles.metrics}>
                 {[
-                  ["ASSIGNED", queue?.counts.all ?? "—", "Campus Poster Challenge"],
+                  [
+                    "ASSIGNED",
+                    queue?.counts.all ?? "—",
+                    taskId === "all"
+                      ? "All tasks"
+                      : queue?.filters.tasks.find((t) => t.id === taskId)?.title ?? "Selected task",
+                  ],
                   ["PENDING REVIEW", queue?.counts.pending_review ?? "—", "Actionable submissions"],
                   ["LATE", queue?.counts.late ?? "—", "Penalty checked by server"],
                   ["MISSING", queue?.counts.missing ?? "—", "Past the effective deadline"],
@@ -2000,18 +2063,159 @@ export default function AdminPage() {
                 </div>
               )}
 
+              {selected.quizSummary && (
+                <div
+                  style={{
+                    marginBottom: 12,
+                    padding: 12,
+                    background: "#f0fdfa",
+                    border: "1px solid #99f6e4",
+                    borderRadius: 6,
+                    color: "#115e59",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div>
+                      <strong style={{ fontSize: 13 }}>{selected.quizSummary.quizTitle}</strong>
+                      <div style={{ fontSize: 12, marginTop: 2 }}>
+                        Correct: <strong>{selected.quizSummary.correctCount} / {selected.quizSummary.totalQuestions}</strong> questions ·
+                        Quiz Score: <strong>{selected.quizSummary.score} / {selected.quizSummary.maxQuizPoints} pts</strong>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuizAnswers((prev) => !prev)}
+                      style={{
+                        background: "#ffffff",
+                        border: "1px solid #5eead4",
+                        color: "#0f766e",
+                        padding: "4px 10px",
+                        borderRadius: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {showQuizAnswers ? "Hide answers" : "View student answers"}
+                    </button>
+                  </div>
+
+                  {showQuizAnswers && (
+                    <div style={{ marginTop: 10, display: "grid", gap: 8 }}>
+                      {selected.quizSummary.answers.map((ans, idx) => (
+                        <div
+                          key={ans.questionId}
+                          style={{
+                            padding: 8,
+                            background: "#ffffff",
+                            border: `1px solid ${ans.isCorrect ? "#86efac" : "#fca5a5"}`,
+                            borderRadius: 4,
+                            fontSize: 12,
+                            color: "#0f172a",
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+                            <span>Q{idx + 1}. {ans.question}</span>
+                            <span style={{ color: ans.isCorrect ? "#15803d" : "#b91c1c" }}>
+                              {ans.isCorrect ? "Correct" : "Wrong"} ({ans.pointsEarned}/{ans.maxPoints})
+                            </span>
+                          </div>
+                          <div style={{ marginTop: 4, fontSize: 11, color: "#475569" }}>
+                            Picked:{" "}
+                            {ans.selectedIndices.length > 0
+                              ? ans.selectedIndices.map((i) => ans.options[i] ?? `#${i}`).join(", ")
+                              : "None"}
+                          </div>
+                          <div style={{ fontSize: 11, color: "#15803d" }}>
+                            Correct:{" "}
+                            {ans.correctIndices.map((i) => ans.options[i] ?? `#${i}`).join(", ")}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {selected.rowStatus === "missing" ? (
                 <div
                   className={styles.readonly}
                   style={{ background: "#fff5f5", border: "1px solid #fed7d7", color: "#9b1c1c", marginTop: 0 }}
                 >
                   <strong>Missing Submission (Read-only)</strong>
-                  <p style={{ margin: "4px 0 0" }}>Participant has not submitted for this task and the deadline has passed.</p>
+                  <p style={{ margin: "4px 0 0" }}>
+                    {selected.quizSummary
+                      ? "Quiz completed above, but Drive proof has not been submitted yet."
+                      : "Participant has not submitted for this task and the deadline has passed."}
+                  </p>
+                </div>
+              ) : selected.driveLink?.startsWith("in-site-quiz://") ? (
+                <div className={styles.readonly} style={{ marginTop: 0 }}>
+                  <strong>In-Site Quiz Submission</strong>
+                  <p style={{ margin: "4px 0 0" }}>Auto-scored above. No external Drive link required.</p>
                 </div>
               ) : (
-                <a className={styles.proof} href={selected.driveLink ?? "#"} target="_blank" rel="noopener noreferrer">
-                  Open proof in Drive ↗
-                </a>
+                <div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <a className={styles.proof} href={selected.driveLink ?? "#"} target="_blank" rel="noopener noreferrer">
+                      Open proof in Drive ↗
+                    </a>
+                    {getDrivePreviewUrl(selected.driveLink) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDrivePreview((prev) => !prev)}
+                        style={{
+                          padding: "8px 12px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        {showDrivePreview ? "Hide preview" : "Inline preview"}
+                      </button>
+                    )}
+                  </div>
+                  {looksNonPublicDriveLink(selected.driveLink) && (
+                    <div
+                      className={styles.notice}
+                      style={{ background: "#fffbeb", borderColor: "#fde68a", color: "#92400e", margin: "8px 0 0" }}
+                    >
+                      <span>!</span>This link may not be a direct public Drive file. If access is denied, ask the participant to set sharing to &quot;Anyone with the link can view&quot;.
+                    </div>
+                  )}
+                  {showDrivePreview && getDrivePreviewUrl(selected.driveLink) && (
+                    <iframe
+                      title="Drive proof preview"
+                      src={getDrivePreviewUrl(selected.driveLink)!}
+                      style={{
+                        width: "100%",
+                        height: 300,
+                        marginTop: 8,
+                        border: "1px solid #cbd5e1",
+                        borderRadius: 6,
+                        background: "#f8fafc",
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+
+              {selected.task.type === "both" && (
+                <div
+                  className={styles.notice}
+                  style={{ background: "#f5f3ff", borderColor: "#ddd6fe", color: "#5b21b6", margin: "10px 0 0" }}
+                >
+                  <span>i</span>
+                  Hybrid total = Quiz ({selected.quizSummary?.score ?? 0} auto) + Proof (
+                  {selected.pointsAwarded ?? 0} / {selected.task.maxPoints}
+                  {selected.penaltyApplied ? ` - ${selected.penaltyApplied} penalty` : ""}) ={" "}
+                  <strong>
+                    {selected.finalPoints ?? (selected.quizSummary?.score ?? 0)} pts
+                  </strong>
+                </div>
               )}
 
               {selected.flags?.duplicateLink && (
@@ -2023,15 +2227,6 @@ export default function AdminPage() {
                   Duplicate proof link: matches submission by{" "}
                   <strong>{selected.duplicateNotice?.otherParticipantName ?? "another participant"}</strong>{" "}
                   {selected.duplicateNotice?.otherParticipantId ? `(${selected.duplicateNotice.otherParticipantId})` : ""}.
-                </div>
-              )}
-
-              {selected.task.type === "both" && (
-                <div
-                  className={styles.notice}
-                  style={{ background: "#f5f3ff", borderColor: "#ddd6fe", color: "#5b21b6", margin: "10px 0 0" }}
-                >
-                  <span>i</span>Hybrid task: Review proof below; quiz points are combined automatically.
                 </div>
               )}
 
@@ -2162,7 +2357,7 @@ export default function AdminPage() {
               )}
 
               {/* Super Admin Extensions */}
-              {!isViewer && persona === "admin-s" && !isMobile && (
+              {!isViewer && isSuperAdmin && !isMobile && (
                 <div style={{ marginTop: 10 }}>
                   {extensionMode ? (
                     <div
@@ -2592,48 +2787,19 @@ export default function AdminPage() {
               )}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
-                <button
-                  type="button"
-                  disabled={reauthing}
-                  onClick={async () => {
-                    try {
-                      setReauthing(true);
-                      setReauthError(null);
-                      await request("/api/admin/session", {
-                        method: "POST",
-                        body: JSON.stringify({ persona }),
-                      });
-                      setReauthOpen(false);
-                      setNotice("Session renewed successfully.");
-                      if (pendingRetry) {
-                        const retry = pendingRetry;
-                        setPendingRetry(null);
-                        await retry();
-                      }
-                    } catch (err: unknown) {
-                      setReauthError(err instanceof Error ? err.message : "Re-authentication failed.");
-                    } finally {
-                      setReauthing(false);
-                    }
-                  }}
-                  className={styles.actionBtnPrimary}
-                  style={{ width: "100%", justifyContent: "center", height: 38 }}
-                >
-                  {reauthing ? "Renewing session…" : `Re-authenticate as ${persona}`}
-                </button>
-
                 <a
                   href="/admin/login"
+                  className={styles.actionBtnPrimary}
                   style={{
-                    display: "block",
-                    textAlign: "center",
-                    fontSize: 12,
-                    color: "#64748b",
-                    textDecoration: "underline",
-                    marginTop: 4,
+                    width: "100%",
+                    justifyContent: "center",
+                    height: 38,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    textDecoration: "none",
                   }}
                 >
-                  Or sign in with Google Account →
+                  Sign in again with Google →
                 </a>
               </div>
             </div>

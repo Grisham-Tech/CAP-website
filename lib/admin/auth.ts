@@ -28,10 +28,13 @@ export const CAPABILITIES = {
   "scoreAdjustments.manage": ["super_admin"],
   "users.manage": ["super_admin"],
   "participants.view": ["super_admin", "reviewer", "viewer"],
+  "participants.export": ["super_admin", "viewer"],
   "participants.manage": ["super_admin"],
   "tasks.view": ["super_admin", "reviewer", "viewer"],
   "tasks.manage": ["super_admin"],
+  "audit.view": ["super_admin", "reviewer"],
   "content.view": ["super_admin", "reviewer", "viewer"],
+  "content.draft": ["super_admin", "reviewer"],
   "content.manage": ["super_admin"],
 } as const satisfies Record<string, readonly Role[]>;
 
@@ -279,8 +282,25 @@ export async function getSession(request?: Request): Promise<AdminUser | null> {
   }
 
   return null;
+}
 
-  return null;
+export function assertCmsDraftOrManage(
+  user: AdminUser,
+  nextStatus: string | undefined,
+  options?: { isProgramInfo?: boolean }
+): void {
+  if (user.role === "super_admin") return;
+  if (user.role !== "reviewer") {
+    throw new ApiError(403, "FORBIDDEN", "Your role cannot modify content.");
+  }
+  const allowedStatus = options?.isProgramInfo ? "placeholder" : "draft";
+  if (nextStatus !== undefined && nextStatus !== allowedStatus) {
+    throw new ApiError(
+      403,
+      "FORBIDDEN",
+      `Reviewers can only save content as ${allowedStatus}. Publishing requires Super Admin approval.`
+    );
+  }
 }
 
 export function allows(user: AdminUser | null, capability: keyof typeof CAPABILITIES) {

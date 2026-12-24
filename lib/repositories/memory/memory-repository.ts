@@ -1,11 +1,20 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { calculateFinalScore, calculateSubmissionPenalty, describePenalty } from "@/lib/review-engine/penalty-calculator";
 import { validateAndExtractDriveKey } from "@/lib/admin/validation";
+import {
+  buildQuizSummary,
+  getQuizMaxPoints,
+  matchesAssignedTo,
+  QUIZ_TIMER_BUFFER_MS,
+  sanitizeQuizQuestion,
+  scoreQuizAttempt,
+} from "@/lib/admin/quiz-utils";
 import { ApiError } from "@/lib/admin/auth";
 import type { AdminUser, Participant, QueueRow, Submission, Task } from "@/lib/admin/types";
 import { getPrdSeedData } from "@/lib/repositories/seed/prd-seed";
 import type {
   AnnouncementItem,
+  AuditLogEntry,
   BenefitItem,
   BulkApproveItemResult,
   BulkApproveParams,
@@ -14,6 +23,7 @@ import type {
   CreateScoreAdjustmentParams,
   CreateTaskParams,
   DecideParams,
+  ExtensionItem,
   FaqItem,
   GrantExtensionParams,
   GrantExtensionResult,
@@ -22,18 +32,26 @@ import type {
   LeaderboardEntry,
   LeaderboardResult,
   LeaderboardStateInfo,
+  ListAuditLogsQuery,
+  ListAuditLogsResult,
   ListParticipantsQuery,
   ListParticipantsResult,
   MilestoneItem,
   ParticipantDetail,
   ProgramInfoItem,
   PublicContent,
+  QuizAttemptSummary,
   QuizDetail,
+  QuizSummary,
   ListSubmissionsQuery,
   ListSubmissionsResult,
   ParticipantTaskView,
   RegisterParticipantInput,
   ResubmitParams,
+  RetroactiveSubmissionImpact,
+  RetroactiveTaskApplyResult,
+  RetroactiveTaskPatch,
+  RetroactiveTaskPreview,
   ReviseDecisionParams,
   RevokeExtensionResult,
   SaveQuizParams,
@@ -42,7 +60,9 @@ import type {
   SubmissionsRepository,
   SubmitParams,
   SubmitQuizParams,
+  SubmitQuizResult,
   TaskReport,
+  TaskReportQuery,
   TestimonialItem,
 } from "@/lib/repositories/types";
 
@@ -70,7 +90,7 @@ export class MemoryRepository implements SubmissionsRepository {
   private extensions: MemoryExtension[] = [];
   private scoreAdjustments: ScoreAdjustmentDetail[] = [];
   private quizzes: QuizDetail[] = [];
-  private quizResponses: Array<{ id: string; quizId: string; taskId: string; participantId: string; answers: Record<string, number>; score: number; startedAt: string; submittedAt: string }> = [];
+  private quizResponses: Array<{ id: string; quizId: string; taskId: string; participantId: string; answers: Record<string, number[] | number>; score: number; startedAt: string; submittedAt: string; isCompleted: boolean }> = [];
   private faqs: FaqItem[] = [];
   private benefits: BenefitItem[] = [];
   private programInfo: Record<string, ProgramInfoItem> = {};
@@ -118,14 +138,14 @@ export class MemoryRepository implements SubmissionsRepository {
             question: "What is the primary role of a Campus Ambassador?",
             options: ["Campus outreach and leadership", "Taking classes", "Filing taxes", "Campus security"],
             points: 25,
-            correctOptionIndex: 0,
+            correctOptionIndices: [0],
           },
           {
             id: "q2",
             question: "How are task proofs submitted in CAP?",
             options: ["Public Google Drive link", "Uploading files to server", "Via WhatsApp", "Paper printout"],
             points: 25,
-            correctOptionIndex: 0,
+            correctOptionIndices: [0],
           },
         ],
         createdAt: new Date().toISOString(),
@@ -279,12 +299,18 @@ export class MemoryRepository implements SubmissionsRepository {
       ...participant,
       email: user?.role === "viewer" ? "" : participant.email,
     };
+    const quizMax = task.type === "both" ? this.getQuizMaxForTask(task.id) : 0;
+    const hybridQuizScore =
+      task.type === "both" ? (this.getQuizSummaryForPair(task.id, participant.id)?.score ?? 0) : 0;
+
     if (!submission) {
+      const effectiveTaskMaxPoints =
+        task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
       return {
         rowKey: `${task.id}:${participant.id}`,
         id: null,
         participant: sanitizedParticipant,
-        task,
+        task: { ...task, maxPoints: effectiveTaskMaxPoints },
         submittedAt: null,
         versionNo: null,
         rev: null,
@@ -294,11 +320,17 @@ export class MemoryRepository implements SubmissionsRepository {
         pointsAwarded: null,
         penaltyPoints: null,
         penaltyApplied: null,
-        finalPoints: null,
+        finalPoints: task.type === "both" && hybridQuizScore > 0 ? hybridQuizScore : null,
         assignedReviewer: null,
         flags: { duplicateLink: false },
       };
     }
+    const effectiveTaskMaxPoints =
+      submission.policySnapshot?.maxPoints !== undefined
+        ? submission.policySnapshot.maxPoints
+        : task.type === "both"
+        ? Math.max(0, task.maxPoints - quizMax)
+        : task.maxPoints;
     const reviewer = submission.assignedReviewerId
       ? this.adminUsers.find((u) => u.id === submission.assignedReviewerId) ?? null
       : null;
@@ -306,7 +338,7 @@ export class MemoryRepository implements SubmissionsRepository {
       rowKey: `${task.id}:${participant.id}`,
       id: submission.id,
       participant: sanitizedParticipant,
-      task,
+      task: { ...task, maxPoints: effectiveTaskMaxPoints },
       submittedAt: submission.submittedAt,
       versionNo: submission.versionNo,
       rev: submission.rev,
@@ -320,7 +352,10 @@ export class MemoryRepository implements SubmissionsRepository {
       pointsAwarded: submission.pointsAwarded,
       penaltyPoints: submission.penaltyPoints,
       penaltyApplied: submission.penaltyApplied,
-      finalPoints: submission.finalPoints,
+      finalPoints:
+        task.type === "both"
+          ? hybridQuizScore + (submission.finalPoints ?? 0)
+          : submission.finalPoints,
       assignedReviewer: reviewer && { id: reviewer.id, name: reviewer.name },
       flags: {
         duplicateLink: isDuplicate,
@@ -411,6 +446,22 @@ export class MemoryRepository implements SubmissionsRepository {
     };
   }
 
+  private getQuizSummaryForPair(taskId: string, participantId: string): QuizSummary | null {
+    const resp = this.quizResponses.find(
+      (r) => r.taskId === taskId && r.participantId === participantId && r.isCompleted
+    );
+    if (!resp) return null;
+    const quiz = this.quizzes.find((q) => q.id === resp.quizId);
+    if (!quiz) return null;
+    return buildQuizSummary(quiz.title, quiz.questions, resp.answers, resp.submittedAt);
+  }
+
+  private getQuizMaxForTask(taskId: string): number {
+    const quiz = this.quizzes.find((q) => q.taskId === taskId);
+    if (!quiz) return 0;
+    return getQuizMaxPoints(quiz.questions);
+  }
+
   public async getById(id: string, user: AdminUser): Promise<SubmissionDetail> {
     if (id.startsWith("missing:")) {
       const parts = id.split(":");
@@ -433,8 +484,10 @@ export class MemoryRepository implements SubmissionsRepository {
           duplicateFlagsCount++;
         }
       }
+      const quizSummary = this.getQuizSummaryForPair(task.id, participant.id);
       return {
         ...row,
+        finalPoints: quizSummary ? quizSummary.score : row.finalPoints,
         versions: [],
         history: [],
         penaltyExplanation: "No penalty",
@@ -448,6 +501,7 @@ export class MemoryRepository implements SubmissionsRepository {
           canRevise: false,
           assignedReviewerName: "Unassigned",
         },
+        quizSummary,
         duplicateNotice: null,
         participantStats: { duplicateFlagsCount, rejectionsCount },
       };
@@ -516,6 +570,11 @@ export class MemoryRepository implements SubmissionsRepository {
     }
     const participantStats = { duplicateFlagsCount, rejectionsCount };
 
+    const quizSummary =
+      task.type === "quiz" || task.type === "both"
+        ? this.getQuizSummaryForPair(task.id, participant.id)
+        : null;
+
     return {
       ...row,
       task: {
@@ -550,6 +609,7 @@ export class MemoryRepository implements SubmissionsRepository {
         canRevise: user?.role === "super_admin" && submission.status !== "pending_review",
         assignedReviewerName: reviewer?.name ?? "Unassigned",
       },
+      quizSummary,
       duplicateNotice,
       participantStats,
     };
@@ -587,11 +647,19 @@ export class MemoryRepository implements SubmissionsRepository {
       }
 
       // 2. Compute totals and metrics in O(P)
+      // For `both` tasks, `submissions.finalPoints` stores only proof net and `quizResponses.score` stores quiz score.
       const metrics = this.participants.map((participant) => {
         const approved = approvedByParticipant.get(participant.id) || [];
         const approvedPoints = approved.reduce((sum, s) => sum + (s.finalPoints ?? 0), 0);
+        const hybridQuizPoints = this.quizResponses
+          .filter((qr) => {
+            if (qr.participantId !== participant.id || !qr.isCompleted) return false;
+            const task = this.tasks.find((t) => t.id === qr.taskId);
+            return task?.type === "both";
+          })
+          .reduce((sum, qr) => sum + qr.score, 0);
         const adjPoints = adjustmentsByParticipant.get(participant.id) || 0;
-        participant.totalPoints = approvedPoints + adjPoints;
+        participant.totalPoints = approvedPoints + hybridQuizPoints + adjPoints;
 
         const tasksCompleted = approved.length;
         const lateCount = approved.filter((s) => s.penaltyDays > 0).length;
@@ -1058,6 +1126,12 @@ export class MemoryRepository implements SubmissionsRepository {
       if (task.type === "quiz") {
         throw new ApiError(422, "INVALID_TASK_TYPE", "Quiz tasks cannot be submitted via Drive link.");
       }
+      if (task.state !== "Live") {
+        throw new ApiError(409, "TASK_NOT_LIVE", "This task is not open for submissions.");
+      }
+      if (!matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+        throw new ApiError(403, "FORBIDDEN", "This task is not assigned to you.");
+      }
 
       const existing = this.submissions.find(
         (s) => s.taskId === params.taskId && s.participantId === params.participantId
@@ -1088,12 +1162,16 @@ export class MemoryRepository implements SubmissionsRepository {
         );
       }
 
+      const quizMaxPoints = task.type === "both" ? this.getQuizMaxForTask(task.id) : 0;
+      const proofMaxPoints =
+        task.type === "both" ? Math.max(0, task.maxPoints - quizMaxPoints) : task.maxPoints;
+
       const penalty = calculateSubmissionPenalty(now, {
         deadline: effectiveDeadline,
         graceMinutes: task.graceMinutes,
         penaltyRate: task.penaltyRate,
         penaltyCap: task.penaltyCap,
-        maxPoints: task.maxPoints,
+        maxPoints: proofMaxPoints,
         cutoffDays: task.cutoffDays,
       });
 
@@ -1125,7 +1203,7 @@ export class MemoryRepository implements SubmissionsRepository {
           graceMinutes: task.graceMinutes,
           penaltyRate: task.penaltyRate,
           penaltyCap: task.penaltyCap,
-          maxPoints: task.maxPoints,
+          maxPoints: proofMaxPoints,
           cutoffDays: task.cutoffDays,
           correctionWindowDays: task.correctionWindowDays,
         },
@@ -1174,20 +1252,37 @@ export class MemoryRepository implements SubmissionsRepository {
         throw new ApiError(403, "FORBIDDEN", "You can only resubmit for your own submission.");
       }
 
-      if (submission.status !== "needs_changes") {
+      const now = new Date();
+      if (submission.status === "pending_review") {
+        if (submission.driveLink.startsWith("in-site-quiz://")) {
+          throw new ApiError(422, "INVALID_TRANSITION", "Quiz-only submissions cannot be updated with a Drive link.");
+        }
+        const task = this.tasks.find((t) => t.id === submission.taskId);
+        if (!task) throw new ApiError(404, "NOT_FOUND", "Task was not found.");
+        const activeExt = this.extensions.find(
+          (e) => e.taskId === submission.taskId && e.participantId === submission.participantId && !e.revokedAt
+        );
+        const effectiveDeadline = activeExt ? activeExt.newDeadline : task.deadline;
+        if (now.getTime() > new Date(effectiveDeadline).getTime()) {
+          throw new ApiError(
+            422,
+            "DEADLINE_PASSED",
+            "Cannot edit a pending submission after the task deadline has passed."
+          );
+        }
+      } else if (submission.status === "needs_changes") {
+        if (submission.correctionDeadline && now.getTime() > new Date(submission.correctionDeadline).getTime()) {
+          throw new ApiError(
+            422,
+            "CORRECTION_WINDOW_EXPIRED",
+            "The correction window has expired. Resubmissions are closed for this task."
+          );
+        }
+      } else {
         throw new ApiError(
           422,
           "INVALID_TRANSITION",
-          `Cannot resubmit. Current status is ${submission.status}. Only submissions in "needs_changes" can be resubmitted.`
-        );
-      }
-
-      const now = new Date();
-      if (submission.correctionDeadline && now.getTime() > new Date(submission.correctionDeadline).getTime()) {
-        throw new ApiError(
-          422,
-          "CORRECTION_WINDOW_EXPIRED",
-          "The correction window has expired. Resubmissions are closed for this task."
+          `Cannot resubmit. Current status is ${submission.status}. Only submissions in "needs_changes" or pre-deadline "pending_review" can be updated.`
         );
       }
 
@@ -1668,17 +1763,59 @@ export class MemoryRepository implements SubmissionsRepository {
 
     this.checkScheduledTasks();
     const now = new Date();
-    return this.tasks
-      .filter((task) => task.state === "Live" || task.state === "Closed")
-      .map((task) => {
+    const views: ParticipantTaskView[] = [];
+
+    for (const task of this.tasks) {
+      if (task.state !== "Live" && task.state !== "Closed") continue;
+
       const submission = this.submissions.find(
         (s) => s.taskId === task.id && s.participantId === participantId
       );
+
+      let quizAttempt: QuizAttemptSummary | null = null;
+      let quizMaxPoints = 0;
+      if (task.type === "quiz" || task.type === "both") {
+        const quiz = this.quizzes.find((q) => q.taskId === task.id);
+        quizMaxPoints = quiz ? getQuizMaxPoints(quiz.questions) : 0;
+        const qr = this.quizResponses.find(
+          (r) => r.taskId === task.id && r.participantId === participantId
+        );
+        if (qr && qr.isCompleted && quiz) {
+          const summary = buildQuizSummary(quiz.title, quiz.questions, qr.answers, qr.submittedAt);
+          quizAttempt = {
+            completed: true,
+            score: summary.score,
+            maxQuizPoints: summary.maxQuizPoints,
+            correctCount: summary.correctCount,
+            totalQuestions: summary.totalQuestions,
+            submittedAt: qr.submittedAt,
+            startedAt: qr.startedAt,
+          };
+        } else if (qr && !qr.isCompleted) {
+          quizAttempt = {
+            completed: false,
+            score: 0,
+            maxQuizPoints: quizMaxPoints,
+            correctCount: 0,
+            totalQuestions: quiz?.questions.length ?? 0,
+            submittedAt: "",
+            startedAt: qr.startedAt,
+          };
+        }
+      }
+
+      const hasActivity = Boolean(submission || quizAttempt?.completed);
+      if (task.state === "Closed" && !hasActivity) continue;
+      if (!hasActivity && !matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+        continue;
+      }
 
       const activeExt = this.extensions.find(
         (e) => e.taskId === task.id && e.participantId === participantId && !e.revokedAt
       );
       const effectiveDeadline = activeExt ? activeExt.newDeadline : task.deadline;
+      const proofMaxPoints =
+        task.type === "both" ? Math.max(0, task.maxPoints - quizMaxPoints) : task.maxPoints;
 
       const evalTime = submission?.firstSubmittedAt ? new Date(submission.firstSubmittedAt) : now;
       const penaltyRes = calculateSubmissionPenalty(evalTime, {
@@ -1686,15 +1823,20 @@ export class MemoryRepository implements SubmissionsRepository {
         graceMinutes: task.graceMinutes,
         penaltyRate: task.penaltyRate,
         penaltyCap: task.penaltyCap,
-        maxPoints: task.maxPoints,
+        maxPoints: proofMaxPoints,
         cutoffDays: task.cutoffDays,
       });
 
       const isCutoffPassed = now.getTime() > new Date(effectiveDeadline).getTime() + task.cutoffDays * 86_400_000;
-      const canSubmit = !submission && !isCutoffPassed && task.type !== "quiz";
+      const isDeadlinePassed = now.getTime() > new Date(effectiveDeadline).getTime();
+      const canSubmit = task.state === "Live" && !submission && !isCutoffPassed && task.type !== "quiz";
       const canResubmit =
-        submission?.status === "needs_changes" &&
-        (!submission.correctionDeadline || now.getTime() <= new Date(submission.correctionDeadline).getTime());
+        Boolean(submission) &&
+        ((submission!.status === "needs_changes" &&
+          (!submission!.correctionDeadline || now.getTime() <= new Date(submission!.correctionDeadline).getTime())) ||
+          (submission!.status === "pending_review" &&
+            !submission!.driveLink.startsWith("in-site-quiz://") &&
+            !isDeadlinePassed));
 
       let reviewerFeedback: string | null = null;
       if (submission?.history) {
@@ -1704,7 +1846,7 @@ export class MemoryRepository implements SubmissionsRepository {
         reviewerFeedback = lastDecision?.reason || lastDecision?.text || null;
       }
 
-      return {
+      views.push({
         task: { ...task },
         submission: submission
           ? {
@@ -1724,6 +1866,7 @@ export class MemoryRepository implements SubmissionsRepository {
             history: submission.history,
           }
           : null,
+        quizAttempt,
         timing: {
           isLate: penaltyRes.isLate,
           badge: penaltyRes.timingBadge,
@@ -1734,8 +1877,10 @@ export class MemoryRepository implements SubmissionsRepository {
         },
         canSubmit,
         canResubmit,
-      };
-    });
+      });
+    }
+
+    return views;
   }
 
   public async listScoreAdjustments(participantId?: string): Promise<ScoreAdjustmentDetail[]> {
@@ -1767,6 +1912,8 @@ export class MemoryRepository implements SubmissionsRepository {
       if (query.status && query.status !== "all") {
         filtered = "Active" === query.status ? filtered : [];
       }
+      if (query.rankMin !== undefined) filtered = filtered.filter((p) => p.rank >= query.rankMin!);
+      if (query.rankMax !== undefined) filtered = filtered.filter((p) => p.rank <= query.rankMax!);
 
       if (query.tasksCompleted !== undefined) {
         filtered = filtered.filter((p) => this.participantStats(p.id).completed === query.tasksCompleted);
@@ -2196,25 +2343,237 @@ export class MemoryRepository implements SubmissionsRepository {
     });
   }
 
-  public async getTaskReport(taskId: string): Promise<TaskReport> {
+  public async getTaskReport(taskId: string, query?: TaskReportQuery): Promise<TaskReport> {
     return this.lock(async () => {
       const task = this.tasks.find((t) => t.id === taskId);
       if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found");
-      const result = await this.list({ taskId, pageSize: 1000 });
+      const baseResult = await this.list({ taskId, pageSize: 1000 });
+      let rows = baseResult.submissions;
+      if (query?.status && query.status !== "all" && query.status !== "assigned") {
+        if (query.status === "on_time" || query.status === "onTime") {
+          rows = rows.filter((r) => r.rowStatus !== "missing" && !r.timing.isLate);
+        } else if (query.status === "late") {
+          rows = rows.filter((r) => r.rowStatus !== "missing" && r.timing.isLate);
+        } else {
+          rows = rows.filter((r) => r.rowStatus === query.status);
+        }
+      }
+      if (query?.college) {
+        const target = query.college.trim().toLowerCase();
+        rows = rows.filter((r) => r.participant.college.trim().toLowerCase() === target);
+      }
+      if (query?.reviewerId) {
+        rows =
+          query.reviewerId === "unassigned"
+            ? rows.filter((r) => !r.assignedReviewer)
+            : rows.filter((r) => r.assignedReviewer?.id === query.reviewerId);
+      }
+      if (query?.timing === "on_time") {
+        rows = rows.filter((r) => r.rowStatus !== "missing" && !r.timing.isLate);
+      } else if (query?.timing === "late") {
+        rows = rows.filter((r) => r.rowStatus !== "missing" && r.timing.isLate);
+      } else if (query?.timing === "missing") {
+        rows = rows.filter((r) => r.rowStatus === "missing");
+      }
+
       return {
         taskId,
         taskTitle: task.title,
         counts: {
-          assigned: result.counts.all,
-          onTime: result.counts.all - result.counts.late - result.counts.missing,
-          late: result.counts.late,
-          pendingReview: result.counts.pending_review,
-          approved: result.counts.approved,
-          needsChanges: result.counts.needs_changes,
-          rejected: result.counts.rejected,
-          missing: result.counts.missing,
+          assigned: baseResult.counts.all,
+          onTime: baseResult.counts.all - baseResult.counts.late - baseResult.counts.missing,
+          late: baseResult.counts.late,
+          pendingReview: baseResult.counts.pending_review,
+          approved: baseResult.counts.approved,
+          needsChanges: baseResult.counts.needs_changes,
+          rejected: baseResult.counts.rejected,
+          missing: baseResult.counts.missing,
         },
-        participants: result.submissions,
+        participants: rows,
+        filters: {
+          colleges: baseResult.filters.colleges,
+          reviewers: baseResult.filters.reviewers,
+        },
+      };
+    });
+  }
+
+  public async listExtensions(taskId?: string): Promise<ExtensionItem[]> {
+    return this.lock(() =>
+      this.extensions
+        .filter((e) => !taskId || e.taskId === taskId)
+        .map((e) => ({
+          id: e.id,
+          taskId: e.taskId,
+          taskTitle: this.tasks.find((t) => t.id === e.taskId)?.title,
+          participantId: e.participantId,
+          participantName: this.participants.find((p) => p.id === e.participantId)?.name,
+          groupLabel: null,
+          originalDeadline: e.originalDeadline,
+          newDeadline: e.newDeadline,
+          reason: e.reason,
+          grantedBy: e.grantedBy,
+          grantedAt: e.grantedAt,
+          revokedAt: e.revokedAt ?? null,
+          revokedBy: e.revokedBy ?? null,
+        }))
+    );
+  }
+
+  public async listAuditLogs(
+    query: ListAuditLogsQuery,
+    actor: AdminUser
+  ): Promise<ListAuditLogsResult> {
+    if (actor.role === "viewer") {
+      throw new ApiError(403, "FORBIDDEN", "Viewers cannot access audit logs.");
+    }
+    const page = Math.max(1, query.page || 1);
+    const pageSize = Math.min(200, Math.max(1, query.pageSize || 50));
+    const allLogs: AuditLogEntry[] = [];
+    for (const sub of this.submissions) {
+      for (const h of sub.history) {
+        allLogs.push({
+          id: h.id,
+          entity: "submission",
+          entityId: sub.id,
+          action: h.decision ?? h.type,
+          reason: h.reason ?? null,
+          changedBy: h.actor,
+          timestamp: h.at,
+        });
+      }
+    }
+    let filtered = allLogs;
+    if (actor.role === "reviewer") {
+      filtered = filtered.filter((l) => l.changedBy === actor.id || l.changedBy === actor.name);
+    } else if (query.changedBy) {
+      filtered = filtered.filter((l) => l.changedBy === query.changedBy);
+    }
+    if (query.entity) filtered = filtered.filter((l) => l.entity === query.entity);
+    if (query.action) filtered = filtered.filter((l) => l.action === query.action);
+    filtered.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    const start = (page - 1) * pageSize;
+    return {
+      logs: filtered.slice(start, start + pageSize),
+      total: filtered.length,
+      page,
+      pageSize,
+    };
+  }
+
+  public async previewRetroactiveTaskUpdate(
+    taskId: string,
+    patch: RetroactiveTaskPatch
+  ): Promise<RetroactiveTaskPreview> {
+    return this.lock(() => {
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found.");
+      const nextDeadline = patch.deadline ?? task.deadline;
+      const nextGrace = patch.graceMinutes ?? task.graceMinutes;
+      const nextRate = patch.penaltyRate ?? task.penaltyRate;
+      const nextCap = patch.penaltyCap ?? task.penaltyCap;
+      const nextCutoff = patch.cutoffDays ?? task.cutoffDays;
+      const quizMax = task.type === "both" ? this.getQuizMaxForTask(taskId) : 0;
+      const proofMax = task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
+
+      const impacts: RetroactiveSubmissionImpact[] = [];
+      for (const sub of this.submissions) {
+        if (sub.taskId !== taskId || sub.driveLink.startsWith("in-site-quiz://")) continue;
+        const ext = this.extensions.find(
+          (e) => e.taskId === taskId && e.participantId === sub.participantId && !e.revokedAt
+        );
+        const effDeadline = ext ? ext.newDeadline : nextDeadline;
+        const recalc = calculateSubmissionPenalty(new Date(sub.firstSubmittedAt), {
+          deadline: effDeadline,
+          graceMinutes: nextGrace,
+          penaltyRate: nextRate,
+          penaltyCap: nextCap,
+          maxPoints: proofMax,
+          cutoffDays: nextCutoff,
+        });
+        let newFinal = sub.finalPoints;
+        if (sub.status === "approved" && sub.pointsAwarded !== null) {
+          const proofScore = calculateFinalScore(sub.pointsAwarded, recalc.penaltyPoints, proofMax);
+          newFinal = proofScore.finalPoints;
+        }
+        if (sub.penaltyPoints !== recalc.penaltyPoints || sub.finalPoints !== newFinal) {
+          impacts.push({
+            submissionId: sub.id,
+            participantId: sub.participantId,
+            participantName:
+              this.participants.find((p) => p.id === sub.participantId)?.name ?? sub.participantId,
+            oldPenaltyPoints: sub.penaltyPoints,
+            newPenaltyPoints: recalc.penaltyPoints,
+            oldFinalPoints: sub.finalPoints,
+            newFinalPoints: newFinal,
+          });
+        }
+      }
+      return {
+        taskId,
+        taskTitle: task.title,
+        affectedCount: impacts.length,
+        impacts,
+      };
+    });
+  }
+
+  public async applyRetroactiveTaskUpdate(
+    taskId: string,
+    patch: RetroactiveTaskPatch,
+    reason: string,
+    actor: AdminUser
+  ): Promise<RetroactiveTaskApplyResult> {
+    if (actor.role !== "super_admin") {
+      throw new ApiError(403, "FORBIDDEN", "Only Super Admins can apply retroactive policy changes.");
+    }
+    if (!reason || reason.trim().length < 10) {
+      throw new ApiError(422, "REASON_REQUIRED", "Audit reason must be at least 10 characters.");
+    }
+    const preview = await this.previewRetroactiveTaskUpdate(taskId, patch);
+    return this.lock(async () => {
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (!task) throw new ApiError(404, "NOT_FOUND", "Task not found.");
+      if (patch.deadline) task.deadline = patch.deadline;
+      if (patch.graceMinutes !== undefined) task.graceMinutes = patch.graceMinutes;
+      if (patch.penaltyRate !== undefined) task.penaltyRate = patch.penaltyRate;
+      if (patch.penaltyCap !== undefined) task.penaltyCap = patch.penaltyCap;
+      if (patch.cutoffDays !== undefined) task.cutoffDays = patch.cutoffDays;
+
+      const quizMax = task.type === "both" ? this.getQuizMaxForTask(taskId) : 0;
+      const proofMax = task.type === "both" ? Math.max(0, task.maxPoints - quizMax) : task.maxPoints;
+
+      for (const impact of preview.impacts) {
+        const sub = this.submissions.find((s) => s.id === impact.submissionId);
+        if (!sub) continue;
+        const ext = this.extensions.find(
+          (e) => e.taskId === taskId && e.participantId === sub.participantId && !e.revokedAt
+        );
+        const effDeadline = ext ? ext.newDeadline : task.deadline;
+        const recalc = calculateSubmissionPenalty(new Date(sub.firstSubmittedAt), {
+          deadline: effDeadline,
+          graceMinutes: task.graceMinutes,
+          penaltyRate: task.penaltyRate,
+          penaltyCap: task.penaltyCap,
+          maxPoints: proofMax,
+          cutoffDays: task.cutoffDays,
+        });
+        sub.isLate = recalc.isLate;
+        sub.penaltyDays = recalc.penaltyDays;
+        sub.penaltyPoints = recalc.penaltyPoints;
+        if (sub.status === "approved" && sub.pointsAwarded !== null) {
+          const proofScore = calculateFinalScore(sub.pointsAwarded, recalc.penaltyPoints, proofMax);
+          sub.penaltyApplied = proofScore.penaltyApplied;
+          sub.finalPoints = proofScore.finalPoints;
+        }
+        sub.rev += 1;
+      }
+
+      await this.recalculateTotalsAndRanks();
+      return {
+        ...preview,
+        applied: true,
+        recalculatedParticipants: preview.affectedCount > 0,
       };
     });
   }
@@ -2313,6 +2672,9 @@ export class MemoryRepository implements SubmissionsRepository {
       questions: quiz.questions.map((question) => ({
         ...question,
         options: [...question.options],
+        ...(question.correctOptionIndices
+          ? { correctOptionIndices: [...question.correctOptionIndices] }
+          : {}),
       })),
     };
   }
@@ -2321,14 +2683,9 @@ export class MemoryRepository implements SubmissionsRepository {
     return this.lock(() => {
       const q = this.quizzes.find((quiz) => quiz.taskId === taskId);
       if (!q) return null;
-      const questions = q.questions.map((qu) => {
-        if (sanitize) {
-          // eslint-disable-next-line @typescript-eslint/no-unused-vars
-          const { correctOptionIndex, ...rest } = qu;
-          return rest;
-        }
-        return qu;
-      });
+      const questions = q.questions.map((qu) =>
+        sanitize ? sanitizeQuizQuestion(qu) : { ...qu, options: [...qu.options] }
+      );
       return {
         ...q,
         questions,
@@ -2336,7 +2693,10 @@ export class MemoryRepository implements SubmissionsRepository {
     });
   }
 
-  public async startQuiz(taskId: string, participantId: string): Promise<QuizDetail> {
+  public async startQuiz(
+    taskId: string,
+    participantId: string
+  ): Promise<QuizDetail & { startedAt?: string; expiresAt?: string }> {
     return this.lock(() => {
       const task = this.tasks.find((candidate) => candidate.id === taskId);
       if (!task) {
@@ -2348,11 +2708,16 @@ export class MemoryRepository implements SubmissionsRepository {
       if (task.state !== "Live") {
         throw new ApiError(409, "QUIZ_NOT_OPEN", "This quiz is not open for attempts yet.");
       }
-      if (
-        this.quizResponses.some(
-          (response) => response.taskId === taskId && response.participantId === participantId
-        )
-      ) {
+
+      const participant = this.participants.find((p) => p.id === participantId);
+      if (participant && !matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+        throw new ApiError(403, "FORBIDDEN", "This quiz is not assigned to you.");
+      }
+
+      const existing = this.quizResponses.find(
+        (response) => response.taskId === taskId && response.participantId === participantId
+      );
+      if (existing && existing.isCompleted) {
         throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
       }
 
@@ -2378,90 +2743,231 @@ export class MemoryRepository implements SubmissionsRepository {
         throw new ApiError(409, "DEADLINE_PASSED", "The deadline for this quiz has passed.");
       }
 
+      const now = new Date();
+      let startedAt = existing?.startedAt;
+      if (!startedAt) {
+        startedAt = now.toISOString();
+        this.quizResponses.push({
+          id: `qr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          quizId: quiz.id,
+          taskId,
+          participantId,
+          answers: {},
+          score: 0,
+          startedAt,
+          submittedAt: startedAt,
+          isCompleted: false,
+        });
+      }
+
+      const expiresAtMs = Math.min(
+        new Date(startedAt).getTime() + quiz.durationMinutes * 60_000,
+        closesAt
+      );
+
       return {
         ...quiz,
-        questions: quiz.questions.map((question) => {
-          // eslint-disable-next-line @typescript-eslint/no-unused-vars
-          const { correctOptionIndex, ...rest } = question;
-          return rest;
-        }),
+        questions: quiz.questions.map((question) => sanitizeQuizQuestion(question)),
+        startedAt,
+        expiresAt: new Date(expiresAtMs).toISOString(),
       };
     });
   }
 
-  public async submitQuiz(params: SubmitQuizParams): Promise<{ score: number; maxPoints: number; submission: SubmissionDetail }> {
+  public async submitQuiz(params: SubmitQuizParams): Promise<SubmitQuizResult> {
     return this.lock(async () => {
+      const task = this.tasks.find((candidate) => candidate.id === params.taskId);
+      if (!task) {
+        throw new ApiError(404, "NOT_FOUND", `Task '${params.taskId}' not found.`);
+      }
+      if (task.type !== "quiz" && task.type !== "both") {
+        throw new ApiError(409, "NOT_A_QUIZ", "This task does not have an in-site quiz.");
+      }
+      if (task.state !== "Live") {
+        throw new ApiError(409, "QUIZ_NOT_OPEN", "This quiz is not open for attempts yet.");
+      }
+
+      const participant = this.participants.find((p) => p.id === params.participantId);
+      if (participant && !matchesAssignedTo(task.assignedTo, { id: participant.id, college: participant.college })) {
+        throw new ApiError(403, "FORBIDDEN", "This quiz is not assigned to you.");
+      }
+
       const quiz = this.quizzes.find((q) => q.taskId === params.taskId);
       if (!quiz) throw new ApiError(404, "NOT_FOUND", "Quiz not found for this task");
 
       const existingResp = this.quizResponses.find(
         (r) => r.taskId === params.taskId && r.participantId === params.participantId
       );
-      if (existingResp) {
+      if (existingResp && existingResp.isCompleted) {
         throw new ApiError(409, "ALREADY_SUBMITTED", "Single-attempt rule: You have already submitted this quiz.");
       }
 
-      let score = 0;
-      let totalMax = 0;
-      for (const q of quiz.questions) {
-        totalMax += q.points;
-        const selected = params.answers[q.id];
-        if (selected !== undefined && selected === q.correctOptionIndex) {
-          score += q.points;
-        }
+      const now = new Date();
+      const extension = this.extensions.find(
+        (candidate) =>
+          candidate.taskId === params.taskId && candidate.participantId === params.participantId && !candidate.revokedAt
+      );
+      const assignment = this.taskAssignments.find(
+        (candidate) =>
+          candidate.taskId === params.taskId && candidate.participantId === params.participantId
+      );
+      const effectiveDeadlineMs = extension
+        ? new Date(extension.newDeadline).getTime()
+        : assignment
+          ? new Date(assignment.effectiveDeadlineAt).getTime()
+          : new Date(task.deadline).getTime();
+      const closesAtMs = effectiveDeadlineMs + (task.graceMinutes ?? 0) * 60_000;
+      if (now.getTime() > closesAtMs) {
+        throw new ApiError(409, "DEADLINE_PASSED", "The deadline for this quiz has passed.");
       }
 
-      this.quizResponses.push({
-        id: `qr-${Date.now()}`,
-        quizId: quiz.id,
-        taskId: params.taskId,
-        participantId: params.participantId,
-        answers: params.answers,
-        score,
-        startedAt: params.startedAt,
-        submittedAt: new Date().toISOString(),
-      });
+      // Require a server-persisted draft from startQuiz() so the timer cannot be bypassed client-side.
+      if (!existingResp) {
+        throw new ApiError(
+          409,
+          "QUIZ_NOT_STARTED",
+          "Quiz attempt was not started. Please open the quiz before submitting."
+        );
+      }
+      const effectiveStartedAt = new Date(existingResp.startedAt);
+      const maxAllowedMs =
+        effectiveStartedAt.getTime() + quiz.durationMinutes * 60_000 + QUIZ_TIMER_BUFFER_MS;
+      if (now.getTime() > maxAllowedMs) {
+        throw new ApiError(
+          409,
+          "QUIZ_TIME_EXPIRED",
+          "The quiz timer has expired. Late quiz submissions are not accepted."
+        );
+      }
 
-      // A quiz attempt implies an assignment; the admin queue/report read task assignments.
-      const task = this.tasks.find((candidate) => candidate.id === params.taskId);
-      if (
-        task &&
-        !this.taskAssignments.some(
-          (assignment) =>
-            assignment.taskId === params.taskId && assignment.participantId === params.participantId
-        )
-      ) {
-        this.taskAssignments.push({
+      const scored = scoreQuizAttempt(quiz.questions, params.answers);
+      const normalizedAnswers: Record<string, number[]> = {};
+      for (const entry of scored.answers) {
+        normalizedAnswers[entry.questionId] = entry.selectedIndices;
+      }
+
+      let responseId: string;
+      if (existingResp) {
+        responseId = existingResp.id;
+        existingResp.answers = normalizedAnswers;
+        existingResp.score = scored.score;
+        existingResp.submittedAt = now.toISOString();
+        existingResp.isCompleted = true;
+      } else {
+        responseId = `qr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        this.quizResponses.push({
+          id: responseId,
+          quizId: quiz.id,
           taskId: params.taskId,
           participantId: params.participantId,
-          effectiveDeadlineAt: task.deadline,
+          answers: normalizedAnswers,
+          score: scored.score,
+          startedAt: effectiveStartedAt.toISOString(),
+          submittedAt: now.toISOString(),
+          isCompleted: true,
         });
       }
 
-      // Update participant points
-      const p = this.participants.find((part) => part.id === params.participantId);
-      if (p) {
-        p.totalPoints += score;
+      // A quiz attempt implies an assignment; the admin queue/report read task assignments.
+      if (!assignment) {
+        this.taskAssignments.push({
+          taskId: params.taskId,
+          participantId: params.participantId,
+          effectiveDeadlineAt: new Date(effectiveDeadlineMs).toISOString(),
+        });
       }
 
-      const submissionId = `sub-${params.taskId}-${params.participantId}`;
-      const existingSub = this.submissions.find((s) => s.id === submissionId);
-      if (existingSub) {
-        existingSub.status = "approved";
-        existingSub.pointsAwarded = score;
-        existingSub.finalPoints = score;
+      let subDetail: SubmissionDetail | null = null;
+      if (task.type === "quiz") {
+        const submissionId = `sub-${params.taskId}-${params.participantId}`;
+        let existingSub = this.submissions.find(
+          (s) => s.taskId === params.taskId && s.participantId === params.participantId
+        );
+        if (existingSub) {
+          existingSub.status = "approved";
+          existingSub.pointsAwarded = scored.score;
+          existingSub.finalPoints = scored.score;
+          existingSub.penaltyApplied = 0;
+          existingSub.rev += 1;
+        } else {
+          existingSub = {
+            id: submissionId,
+            taskId: params.taskId,
+            participantId: params.participantId,
+            driveLink: `in-site-quiz://${quiz.id}/${responseId}`,
+            linkKey: `quiz-${quiz.id}`,
+            notes: null,
+            submittedAt: now.toISOString(),
+            firstSubmittedAt: now.toISOString(),
+            versionNo: 1,
+            rev: 1,
+            isLate: false,
+            penaltyDays: 0,
+            penaltyPercent: 0,
+            penaltyPoints: 0,
+            status: "approved",
+            assignedReviewerId: null,
+            pointsAwarded: scored.score,
+            penaltyApplied: 0,
+            finalPoints: scored.score,
+            correctionDeadline: null,
+            effectiveDeadline: new Date(effectiveDeadlineMs).toISOString(),
+            policySnapshot: {
+              deadline: new Date(effectiveDeadlineMs).toISOString(),
+              graceMinutes: task.graceMinutes,
+              penaltyRate: task.penaltyRate,
+              penaltyCap: task.penaltyCap,
+              maxPoints: scored.maxQuizPoints,
+              cutoffDays: task.cutoffDays,
+              correctionWindowDays: task.correctionWindowDays,
+            },
+            versions: [],
+            history: [
+              {
+                id: crypto.randomUUID(),
+                type: "submitted",
+                at: now.toISOString(),
+                actor: participant?.name ?? params.participantId,
+                text: `Completed in-site quiz (${scored.correctCount}/${scored.totalQuestions} correct, ${scored.score}/${scored.maxQuizPoints} pts).`,
+                versionNo: 1,
+              },
+            ],
+          };
+          this.submissions.push(existingSub);
+        }
+
+        await this.recalculateTotalsAndRanks();
+        subDetail = await this.getById(existingSub.id, {
+          id: "system",
+          name: "System",
+          role: "super_admin",
+          email: "system@cap",
+        });
+      } else {
+        // Hybrid ("both"): preserve Drive proof submission without creating a fake approved row.
+        const existingSub = this.submissions.find(
+          (s) => s.taskId === params.taskId && s.participantId === params.participantId
+        );
+        if (existingSub) {
+          await this.recalculateTotalsAndRanks();
+          subDetail = await this.getById(existingSub.id, {
+            id: "system",
+            name: "System",
+            role: "super_admin",
+            email: "system@cap",
+          });
+        } else {
+          await this.recalculateTotalsAndRanks();
+        }
       }
 
-      await this.recalculateTotalsAndRanks();
-
-      const subDetail = await this.getById(existingSub?.id || this.submissions[0].id, {
-        id: "system",
-        name: "System",
-        role: "super_admin",
-        email: "system@cap",
-      });
-
-      return { score, maxPoints: totalMax, submission: subDetail };
+      return {
+        score: scored.score,
+        maxPoints: scored.maxQuizPoints,
+        correctCount: scored.correctCount,
+        totalQuestions: scored.totalQuestions,
+        submission: subDetail,
+      };
     });
   }
 
@@ -2680,8 +3186,44 @@ export class MemoryRepository implements SubmissionsRepository {
     return this.lock(() => {
       const id = item.id || `testimonial-${Date.now()}`;
       const existing = this.testimonials.find((t) => t.id === id);
+
+      const nextConsent = (item.consentStatus ?? existing?.consentStatus ?? "granted") as
+        | "granted"
+        | "withdrawn";
+      let nextStatus = item.status ?? existing?.status ?? "draft";
+
+      const isWithdrawingConsent =
+        existing?.consentStatus === "granted" && nextConsent === "withdrawn";
+      if (nextConsent === "withdrawn") {
+        if (!isWithdrawingConsent && item.status === "published") {
+          throw new ApiError(
+            422,
+            "CONSENT_REQUIRED",
+            "Cannot publish a testimonial without granted consent."
+          );
+        }
+        nextStatus = "hidden";
+      } else if (nextStatus === "published" && nextConsent !== "granted") {
+        throw new ApiError(
+          422,
+          "CONSENT_REQUIRED",
+          "Cannot publish a testimonial unless consentStatus is 'granted'."
+        );
+      }
+
+      const consentRecordedAt =
+        item.consentRecordedAt ??
+        (existing && existing.consentStatus === nextConsent
+          ? existing.consentRecordedAt
+          : new Date().toISOString());
+
       if (existing) {
-        Object.assign(existing, item, { updatedAt: new Date().toISOString() });
+        Object.assign(existing, item, {
+          consentStatus: nextConsent,
+          consentRecordedAt,
+          status: nextStatus,
+          updatedAt: new Date().toISOString(),
+        });
         return existing;
       }
       const newT: TestimonialItem = {
@@ -2695,8 +3237,9 @@ export class MemoryRepository implements SubmissionsRepository {
         sourceLabel: item.sourceLabel || "pilot",
         quote: item.quote || "",
         verifiedAchievement: item.verifiedAchievement,
-        consentStatus: item.consentStatus || "granted",
-        status: item.status || "draft",
+        consentStatus: nextConsent,
+        consentRecordedAt,
+        status: nextStatus,
         displayOrder: item.displayOrder ?? 0,
         updatedAt: new Date().toISOString(),
       };

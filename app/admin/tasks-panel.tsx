@@ -2,17 +2,33 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { Task } from "@/lib/admin/types";
-import type { TaskReport } from "@/lib/repositories/types";
+import type {
+  ExtensionItem,
+  RetroactiveTaskApplyResult,
+  RetroactiveTaskPreview,
+  TaskReport,
+} from "@/lib/repositories/types";
+import {
+  parseTaskDescriptionAndResources,
+  serializeTaskDescriptionAndResources,
+  type TaskResourceLink,
+} from "@/lib/admin/task-resources";
 import { request, formatDateTime, formatDateInput } from "./api-client";
+import QuizBuilderModal from "./quiz-builder-modal";
 import styles from "./panels.module.css";
 
 type Props = { canManage: boolean };
 
 const STATES = ["Draft", "Scheduled", "Live", "Closed", "Archived"] as const;
 
+type AssignMode = "all" | "college" | "users";
+
 type TaskForm = {
   title: string;
   description: string;
+  resources: TaskResourceLink[];
+  assignMode: AssignMode;
+  assignValue: string;
   type: "proof_link" | "quiz" | "both";
   maxPoints: string;
   deadline: string;
@@ -29,6 +45,9 @@ type TaskForm = {
 const emptyForm: TaskForm = {
   title: "",
   description: "",
+  resources: [],
+  assignMode: "all",
+  assignValue: "",
   type: "proof_link",
   maxPoints: "100",
   deadline: "",
@@ -41,6 +60,25 @@ const emptyForm: TaskForm = {
   state: "Draft",
   scheduledAt: "",
 };
+
+function parseAssignedTo(raw: string | undefined): { assignMode: AssignMode; assignValue: string } {
+  const value = (raw ?? "all").trim();
+  if (!value || value.toLowerCase() === "all") return { assignMode: "all", assignValue: "" };
+  if (value.toLowerCase().startsWith("college:")) {
+    return { assignMode: "college", assignValue: value.slice("college:".length).trim() };
+  }
+  if (value.toLowerCase().startsWith("users:")) {
+    return { assignMode: "users", assignValue: value.slice("users:".length).trim() };
+  }
+  return { assignMode: "college", assignValue: value };
+}
+
+function serializeAssignedTo(mode: AssignMode, value: string): string {
+  if (mode === "all") return "all";
+  const cleaned = value.trim();
+  if (!cleaned) return "all";
+  return `${mode}:${cleaned}`;
+}
 
 const stateBadge = (state: string) =>
   state === "Live"
@@ -63,7 +101,27 @@ export default function TasksPanel({ canManage }: Props) {
   const [saving, setSaving] = useState(false);
 
   const [report, setReport] = useState<TaskReport | null>(null);
+  const [reportTask, setReportTask] = useState<Task | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
+  const [reportStatus, setReportStatus] = useState<string>("all");
+  const [reportCollege, setReportCollege] = useState<string>("");
+  const [reportReviewer, setReportReviewer] = useState<string>("");
+  const [reportTiming, setReportTiming] = useState<string>("");
+  const [quizTask, setQuizTask] = useState<Task | null>(null);
+
+  const [extTask, setExtTask] = useState<Task | null>(null);
+  const [extList, setExtList] = useState<ExtensionItem[]>([]);
+  const [extLoading, setExtLoading] = useState(false);
+  const [extMode, setExtMode] = useState<"single" | "college" | "users">("single");
+  const [extParticipantId, setExtParticipantId] = useState("");
+  const [extGroupLabel, setExtGroupLabel] = useState("");
+  const [extDeadline, setExtDeadline] = useState("");
+  const [extReason, setExtReason] = useState("");
+  const [extSaving, setExtSaving] = useState(false);
+
+  const [retroPreview, setRetroPreview] = useState<RetroactiveTaskPreview | null>(null);
+  const [retroReason, setRetroReason] = useState("");
+  const [retroBusy, setRetroBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -90,9 +148,14 @@ export default function TasksPanel({ canManage }: Props) {
   };
 
   const openEdit = (task: Task) => {
+    const parsedDesc = parseTaskDescriptionAndResources(task.description);
+    const parsedAssign = parseAssignedTo(task.assignedTo);
     setForm({
       title: task.title,
-      description: task.description ?? "",
+      description: parsedDesc.description,
+      resources: parsedDesc.resources,
+      assignMode: parsedAssign.assignMode,
+      assignValue: parsedAssign.assignValue,
       type: task.type,
       maxPoints: String(task.maxPoints),
       deadline: formatDateInput(task.deadline),
@@ -105,6 +168,8 @@ export default function TasksPanel({ canManage }: Props) {
       state: task.state ?? "Draft",
       scheduledAt: task.scheduledAt ? formatDateInput(task.scheduledAt) : "",
     });
+    setRetroPreview(null);
+    setRetroReason("");
     setEditing(task);
     setCreating(false);
   };
@@ -113,11 +178,14 @@ export default function TasksPanel({ canManage }: Props) {
     setEditing(null);
     setCreating(false);
     setSaving(false);
+    setRetroPreview(null);
+    setRetroReason("");
   };
 
   const toPayload = () => ({
     title: form.title,
-    description: form.description,
+    description: serializeTaskDescriptionAndResources(form.description, form.resources),
+    assignedTo: serializeAssignedTo(form.assignMode, form.assignValue),
     type: form.type,
     maxPoints: Number(form.maxPoints),
     deadline: form.deadline ? new Date(form.deadline).toISOString() : "",
@@ -130,6 +198,61 @@ export default function TasksPanel({ canManage }: Props) {
     state: form.state,
     scheduledAt: form.state === "Scheduled" && form.scheduledAt ? new Date(form.scheduledAt).toISOString() : null,
   });
+
+  const runRetroPreview = async () => {
+    if (!editing) return;
+    setRetroBusy(true);
+    setError(null);
+    try {
+      const preview = await request<RetroactiveTaskPreview>(`/api/admin/tasks/${editing.id}/retroactive`, {
+        method: "POST",
+        body: JSON.stringify({
+          mode: "preview",
+          deadline: form.deadline ? new Date(form.deadline).toISOString() : undefined,
+          graceMinutes: Number(form.graceMinutes),
+          penaltyRate: Number(form.penaltyRate),
+          penaltyCap: Number(form.penaltyCap),
+          cutoffDays: Number(form.cutoffDays),
+        }),
+      });
+      setRetroPreview(preview);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to preview retroactive impact.");
+    } finally {
+      setRetroBusy(false);
+    }
+  };
+
+  const runRetroApply = async () => {
+    if (!editing) return;
+    if (retroReason.trim().length < 10) {
+      setError("Audit reason must be at least 10 characters to apply retroactive changes.");
+      return;
+    }
+    setRetroBusy(true);
+    setError(null);
+    try {
+      const res = await request<RetroactiveTaskApplyResult>(`/api/admin/tasks/${editing.id}/retroactive`, {
+        method: "POST",
+        body: JSON.stringify({
+          mode: "apply",
+          deadline: form.deadline ? new Date(form.deadline).toISOString() : undefined,
+          graceMinutes: Number(form.graceMinutes),
+          penaltyRate: Number(form.penaltyRate),
+          penaltyCap: Number(form.penaltyCap),
+          cutoffDays: Number(form.cutoffDays),
+          reason: retroReason.trim(),
+        }),
+      });
+      setNotice(`Applied retroactive policy update to "${editing.title}" (${res.affectedCount} submission(s) recalculated).`);
+      closeModal();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to apply retroactive changes.");
+    } finally {
+      setRetroBusy(false);
+    }
+  };
 
   const save = async () => {
     if (form.state === "Scheduled" && !form.scheduledAt) {
@@ -193,19 +316,137 @@ export default function TasksPanel({ canManage }: Props) {
     }
   };
 
+  const fetchReport = useCallback(
+    async (
+      task: Task,
+      opts: { status?: string; college?: string; reviewerId?: string; timing?: string }
+    ) => {
+      setReportLoading(true);
+      setError(null);
+      try {
+        const params = new URLSearchParams();
+        if (opts.status && opts.status !== "all" && opts.status !== "assigned") params.set("status", opts.status);
+        if (opts.college) params.set("college", opts.college);
+        if (opts.reviewerId) params.set("reviewerId", opts.reviewerId);
+        if (opts.timing) params.set("timing", opts.timing);
+        const qs = params.toString();
+        const result = await request<TaskReport>(
+          `/api/admin/tasks/${task.id}/report${qs ? `?${qs}` : ""}`
+        );
+        setReport(result);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Unable to load task report.");
+      } finally {
+        setReportLoading(false);
+      }
+    },
+    []
+  );
+
   const openReport = async (task: Task) => {
-    setReportLoading(true);
+    setReportTask(task);
+    setReportStatus("all");
+    setReportCollege("");
+    setReportReviewer("");
+    setReportTiming("");
     setReport(null);
+    await fetchReport(task, {});
+  };
+
+  const openExtensions = async (task: Task) => {
+    setExtTask(task);
+    setExtList([]);
+    setExtMode("single");
+    setExtParticipantId("");
+    setExtGroupLabel("");
+    setExtDeadline("");
+    setExtReason("");
+    setExtLoading(true);
     setError(null);
     try {
-      const result = await request<TaskReport>(`/api/admin/tasks/${task.id}/report`);
-      setReport(result);
+      const res = await request<{ extensions: ExtensionItem[] }>(
+        `/api/admin/extensions?taskId=${encodeURIComponent(task.id)}`
+      );
+      setExtList(res.extensions);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to load task report.");
+      setError(err instanceof Error ? err.message : "Unable to load extensions.");
     } finally {
-      setReportLoading(false);
+      setExtLoading(false);
     }
   };
+
+  const grantExt = async () => {
+    if (!extTask) return;
+    const targetVal = extParticipantId.trim();
+    if (!targetVal || !extDeadline || extReason.trim().length < 5) {
+      setError("Target, new deadline, and a reason (min 5 chars) are required.");
+      return;
+    }
+    setExtSaving(true);
+    setError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        taskId: extTask.id,
+        newDeadline: new Date(extDeadline).toISOString(),
+        reason: extReason.trim(),
+        groupLabel: extGroupLabel.trim() || null,
+      };
+      if (extMode === "single") {
+        payload.participantId = targetVal;
+      } else if (extMode === "college") {
+        payload.college = targetVal;
+      } else {
+        payload.participantIds = targetVal
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+
+      const res = await request<{ group?: boolean; grantedCount?: number; skippedCount?: number }>(
+        "/api/admin/extensions",
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      if (res.group) {
+        setNotice(
+          `Granted group extension on "${extTask.title}": ${res.grantedCount ?? 0} granted, ${res.skippedCount ?? 0} skipped.`
+        );
+      } else {
+        setNotice(`Granted extension for ${targetVal} on "${extTask.title}".`);
+      }
+      setExtParticipantId("");
+      setExtGroupLabel("");
+      setExtDeadline("");
+      setExtReason("");
+      await openExtensions(extTask);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to grant extension.");
+    } finally {
+      setExtSaving(false);
+    }
+  };
+
+  const revokeExt = async (extensionId: string) => {
+    if (!extTask || !window.confirm("Revoke this extension and recalculate penalties?")) return;
+    setError(null);
+    try {
+      await request(`/api/admin/extensions/${extensionId}`, { method: "DELETE" });
+      setNotice("Extension revoked and penalties recalculated.");
+      await openExtensions(extTask);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to revoke extension.");
+    }
+  };
+
+  const reportExportUrl = (() => {
+    if (!report) return "#";
+    const params = new URLSearchParams();
+    if (reportStatus && reportStatus !== "all" && reportStatus !== "assigned") params.set("status", reportStatus);
+    if (reportCollege) params.set("college", reportCollege);
+    if (reportReviewer) params.set("reviewerId", reportReviewer);
+    if (reportTiming) params.set("timing", reportTiming);
+    const qs = params.toString();
+    return `/api/admin/tasks/${report.taskId}/report/export${qs ? `?${qs}` : ""}`;
+  })();
 
   return (
     <div className={styles.wrap}>
@@ -279,6 +520,24 @@ export default function TasksPanel({ canManage }: Props) {
                         <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => void openReport(task)}>
                           Report
                         </button>
+                        {(task.type === "quiz" || task.type === "both") && (
+                          <button
+                            type="button"
+                            className={`${styles.btn} ${styles.btnSmall}`}
+                            onClick={() => setQuizTask(task)}
+                          >
+                            Quiz Builder
+                          </button>
+                        )}
+                        {canManage && (
+                          <button
+                            type="button"
+                            className={`${styles.btn} ${styles.btnSmall}`}
+                            onClick={() => void openExtensions(task)}
+                          >
+                            Extensions
+                          </button>
+                        )}
                         {canManage && (
                           <>
                             <button type="button" className={`${styles.btn} ${styles.btnSmall}`} onClick={() => openEdit(task)}>
@@ -448,6 +707,132 @@ export default function TasksPanel({ canManage }: Props) {
                 <input type="checkbox" checked={form.isMandatory} onChange={(e) => setForm({ ...form, isMandatory: e.target.checked })} />
                 Mandatory task
               </label>
+
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}>
+                <div className={styles.grid}>
+                  <div className={styles.field}>
+                    <label>Assigned To</label>
+                    <select
+                      className={styles.select}
+                      value={form.assignMode}
+                      onChange={(e) => setForm({ ...form, assignMode: e.target.value as AssignMode })}
+                    >
+                      <option value="all">All active ambassadors</option>
+                      <option value="college">Specific college(s)</option>
+                      <option value="users">Specific participant ID(s)</option>
+                    </select>
+                  </div>
+                  {form.assignMode !== "all" && (
+                    <div className={styles.field}>
+                      <label>{form.assignMode === "college" ? "College name(s), comma-separated" : "Participant ID(s), comma-separated"}</label>
+                      <input
+                        className={styles.input}
+                        value={form.assignValue}
+                        onChange={(e) => setForm({ ...form, assignValue: e.target.value })}
+                        placeholder={form.assignMode === "college" ? "e.g. IIT BHU, BHU" : "e.g. CAP-0001, CAP-0002"}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>Resources / Attachment Links</label>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSmall}`}
+                    onClick={() => setForm({ ...form, resources: [...form.resources, { label: "", url: "" }] })}
+                  >
+                    + Add Link
+                  </button>
+                </div>
+                {form.resources.map((res, idx) => (
+                  <div key={idx} style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                    <input
+                      className={styles.input}
+                      style={{ flex: 1 }}
+                      placeholder="Label (e.g. Poster template)"
+                      value={res.label}
+                      onChange={(e) => {
+                        const next = [...form.resources];
+                        next[idx] = { ...next[idx], label: e.target.value };
+                        setForm({ ...form, resources: next });
+                      }}
+                    />
+                    <input
+                      className={styles.input}
+                      style={{ flex: 2 }}
+                      placeholder="https://…"
+                      value={res.url}
+                      onChange={(e) => {
+                        const next = [...form.resources];
+                        next[idx] = { ...next[idx], url: e.target.value };
+                        setForm({ ...form, resources: next });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSmall}`}
+                      onClick={() => setForm({ ...form, resources: form.resources.filter((_, i) => i !== idx) })}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {editing && editing.state === "Live" && canManage && (
+                <div style={{ marginTop: 12, padding: 10, background: "#f8fafb", border: "1px solid #dbe2e6", borderRadius: 6 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span className={styles.hint}>
+                      <strong>Retroactive deadline/penalty update:</strong> preview which existing submissions change before applying.
+                    </span>
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSmall}`}
+                      disabled={retroBusy}
+                      onClick={() => void runRetroPreview()}
+                    >
+                      {retroBusy ? "Checking…" : "Preview Impact"}
+                    </button>
+                  </div>
+                  {retroPreview && (
+                    <div style={{ marginTop: 8 }}>
+                      <p className={styles.hint}>
+                        <strong>{retroPreview.affectedCount}</strong> submission(s) affected.
+                      </p>
+                      {retroPreview.impacts.length > 0 && (
+                        <div style={{ maxHeight: 120, overflowY: "auto", fontSize: 12, marginBottom: 8 }}>
+                          {retroPreview.impacts.slice(0, 15).map((imp) => (
+                            <div key={imp.submissionId}>
+                              {imp.participantName} ({imp.participantId}): penalty {imp.oldPenaltyPoints} → {imp.newPenaltyPoints}
+                              {imp.oldFinalPoints !== imp.newFinalPoints ? `, final ${imp.oldFinalPoints ?? "—"} → ${imp.newFinalPoints ?? "—"}` : ""}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <input
+                          className={styles.input}
+                          style={{ flex: 1 }}
+                          placeholder="Audit reason (min 10 chars) to apply retroactively…"
+                          value={retroReason}
+                          onChange={(e) => setRetroReason(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSmall}`}
+                          disabled={retroBusy || retroReason.trim().length < 10}
+                          onClick={() => void runRetroApply()}
+                        >
+                          Apply Retroactively
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <div className={styles.modalFoot}>
               <button type="button" className={styles.btn} onClick={closeModal}>
@@ -479,38 +864,113 @@ export default function TasksPanel({ canManage }: Props) {
               ) : (
                 <>
                   <div className={styles.metrics}>
-                    <div className={styles.metric}>
-                      <span>Assigned</span>
-                      <strong>{report.counts.assigned}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>On time</span>
-                      <strong>{report.counts.onTime}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Late</span>
-                      <strong>{report.counts.late}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Pending review</span>
-                      <strong>{report.counts.pendingReview}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Approved</span>
-                      <strong>{report.counts.approved}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Needs changes</span>
-                      <strong>{report.counts.needsChanges}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Rejected</span>
-                      <strong>{report.counts.rejected}</strong>
-                    </div>
-                    <div className={styles.metric}>
-                      <span>Missing</span>
-                      <strong>{report.counts.missing}</strong>
-                    </div>
+                    {[
+                      ["all", "Assigned", report.counts.assigned],
+                      ["on_time", "On time", report.counts.onTime],
+                      ["late", "Late", report.counts.late],
+                      ["pending_review", "Pending review", report.counts.pendingReview],
+                      ["approved", "Approved", report.counts.approved],
+                      ["needs_changes", "Needs changes", report.counts.needsChanges],
+                      ["rejected", "Rejected", report.counts.rejected],
+                      ["missing", "Missing", report.counts.missing],
+                    ].map(([key, label, value]) => {
+                      const active = reportStatus === key;
+                      return (
+                        <button
+                          key={String(key)}
+                          type="button"
+                          className={styles.metric}
+                          style={{
+                            textAlign: "left",
+                            cursor: "pointer",
+                            borderColor: active ? "#0f766e" : undefined,
+                            background: active ? "#f0fdfa" : undefined,
+                          }}
+                          onClick={() => {
+                            const nextStatus = String(key);
+                            setReportStatus(nextStatus);
+                            if (reportTask) {
+                              void fetchReport(reportTask, {
+                                status: nextStatus,
+                                college: reportCollege,
+                                reviewerId: reportReviewer,
+                                timing: reportTiming,
+                              });
+                            }
+                          }}
+                        >
+                          <span>{label}</span>
+                          <strong>{value}</strong>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className={styles.filters} style={{ margin: "10px 0" }}>
+                    <select
+                      className={styles.select}
+                      value={reportCollege}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setReportCollege(val);
+                        if (reportTask) {
+                          void fetchReport(reportTask, {
+                            status: reportStatus,
+                            college: val,
+                            reviewerId: reportReviewer,
+                            timing: reportTiming,
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">All colleges</option>
+                      {report.filters?.colleges.map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                    <select
+                      className={styles.select}
+                      value={reportReviewer}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setReportReviewer(val);
+                        if (reportTask) {
+                          void fetchReport(reportTask, {
+                            status: reportStatus,
+                            college: reportCollege,
+                            reviewerId: val,
+                            timing: reportTiming,
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">All reviewers</option>
+                      <option value="unassigned">Unassigned</option>
+                      {report.filters?.reviewers.map((r) => (
+                        <option key={r.id} value={r.id}>{r.name}</option>
+                      ))}
+                    </select>
+                    <select
+                      className={styles.select}
+                      value={reportTiming}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setReportTiming(val);
+                        if (reportTask) {
+                          void fetchReport(reportTask, {
+                            status: reportStatus,
+                            college: reportCollege,
+                            reviewerId: reportReviewer,
+                            timing: val,
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">All timings</option>
+                      <option value="on_time">On time</option>
+                      <option value="late">Late</option>
+                      <option value="missing">Missing</option>
+                    </select>
                   </div>
 
                   <div className={styles.tableWrap} style={{ maxHeight: 340 }}>
@@ -556,7 +1016,7 @@ export default function TasksPanel({ canManage }: Props) {
                 <a
                   className={`${styles.btn} ${styles.btnPrimary}`}
                   style={{ display: "inline-flex", alignItems: "center", textDecoration: "none" }}
-                  href={`/api/admin/tasks/${report.taskId}/report/export`}
+                  href={reportExportUrl}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -569,6 +1029,155 @@ export default function TasksPanel({ canManage }: Props) {
             </div>
           </div>
         </div>
+      )}
+
+      {extTask && (
+        <div className={styles.modalOverlay} role="dialog" aria-modal="true">
+          <div className={styles.modal} style={{ width: "min(760px, 96vw)" }}>
+            <div className={styles.modalHead}>
+              <div>
+                <h3>Extensions — {extTask.title}</h3>
+                <p>Grant, view, or revoke participant deadline extensions.</p>
+              </div>
+              <button type="button" className={styles.modalClose} onClick={() => setExtTask(null)} aria-label="Close">
+                ×
+              </button>
+            </div>
+            <div className={styles.modalBody}>
+              <div className={styles.grid} style={{ marginBottom: 12 }}>
+                <div className={styles.field}>
+                  <label>Target scope</label>
+                  <select
+                    className={styles.select}
+                    value={extMode}
+                    onChange={(e) => {
+                      setExtMode(e.target.value as "single" | "college" | "users");
+                      setExtParticipantId("");
+                    }}
+                  >
+                    <option value="single">Single participant</option>
+                    <option value="college">By college (group)</option>
+                    <option value="users">Multiple participant IDs</option>
+                  </select>
+                </div>
+                <div className={styles.field}>
+                  <label>
+                    {extMode === "single"
+                      ? "Participant ID"
+                      : extMode === "college"
+                      ? "College name (exact)"
+                      : "Participant IDs (comma-separated)"}
+                  </label>
+                  <input
+                    className={styles.input}
+                    value={extParticipantId}
+                    onChange={(e) => setExtParticipantId(e.target.value)}
+                    placeholder={
+                      extMode === "single"
+                        ? "e.g. CAP-0001"
+                        : extMode === "college"
+                        ? "e.g. IIT BHU"
+                        : "e.g. CAP-0001, CAP-0002"
+                    }
+                  />
+                </div>
+                <div className={styles.field}>
+                  <label>Group label (optional)</label>
+                  <input
+                    className={styles.input}
+                    value={extGroupLabel}
+                    onChange={(e) => setExtGroupLabel(e.target.value)}
+                    placeholder="e.g. Exam Cohort"
+                  />
+                </div>
+                <div className={styles.field}>
+                  <label>New deadline</label>
+                  <input
+                    type="datetime-local"
+                    className={styles.input}
+                    value={extDeadline}
+                    onChange={(e) => setExtDeadline(e.target.value)}
+                  />
+                </div>
+                <div className={styles.field}>
+                  <label>Reason (min 5 chars)</label>
+                  <input
+                    className={styles.input}
+                    value={extReason}
+                    onChange={(e) => setExtReason(e.target.value)}
+                    placeholder="Medical / exam extension…"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSmall}`}
+                disabled={extSaving || !extParticipantId.trim() || !extDeadline || extReason.trim().length < 5}
+                onClick={() => void grantExt()}
+              >
+                {extSaving ? "Granting…" : "Grant Extension"}
+              </button>
+
+              <div className={styles.tableWrap} style={{ marginTop: 14, maxHeight: 280 }}>
+                <table className={styles.table}>
+                  <thead>
+                    <tr>
+                      <th>Participant</th>
+                      <th>New Deadline</th>
+                      <th>Reason</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {extLoading ? (
+                      <tr><td className={styles.tableEmpty} colSpan={5}>Loading extensions…</td></tr>
+                    ) : extList.length === 0 ? (
+                      <tr><td className={styles.tableEmpty} colSpan={5}>No extensions granted yet.</td></tr>
+                    ) : (
+                      extList.map((ext) => (
+                        <tr key={ext.id}>
+                          <td>
+                            <strong>{ext.participantName ?? ext.participantId}</strong>
+                            <small>{ext.participantId}{ext.groupLabel ? ` · ${ext.groupLabel}` : ""}</small>
+                          </td>
+                          <td>{formatDateTime(ext.newDeadline)}</td>
+                          <td>{ext.reason}</td>
+                          <td>{ext.revokedAt ? "Revoked" : "Active"}</td>
+                          <td>
+                            {!ext.revokedAt && (
+                              <button
+                                type="button"
+                                className={`${styles.btn} ${styles.btnSmall} ${styles.btnDanger}`}
+                                onClick={() => void revokeExt(ext.id)}
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className={styles.modalFoot}>
+              <button type="button" className={styles.btn} onClick={() => setExtTask(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {quizTask && (
+        <QuizBuilderModal
+          task={quizTask}
+          canManage={canManage}
+          onClose={() => setQuizTask(null)}
+          onSaved={(msg) => setNotice(msg)}
+        />
       )}
     </div>
   );

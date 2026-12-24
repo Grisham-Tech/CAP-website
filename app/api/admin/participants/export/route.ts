@@ -27,7 +27,9 @@ function toOptionalNumber(value: string | null): number | undefined {
 export async function GET(request: Request) {
   await ensureDynamicConnection();
   try {
-    await requireCapability("participants.view", request);
+    // Reviewers are blocked from participant CSV exports (403); viewers receive redacted rows (PRD 6.2 G).
+    const actor = await requireCapability("participants.export", request);
+    const isViewer = actor.role === "viewer";
     const { searchParams } = new URL(request.url);
 
     const repo = getRepository();
@@ -37,6 +39,8 @@ export async function GET(request: Request) {
       branch: searchParams.get("branch") ?? undefined,
       year: searchParams.get("year") ?? undefined,
       status: searchParams.get("status") ?? undefined,
+      rankMin: toOptionalNumber(searchParams.get("rankMin")),
+      rankMax: toOptionalNumber(searchParams.get("rankMax")),
       tasksCompleted: toOptionalNumber(searchParams.get("tasksCompleted")),
       lateCount: toOptionalNumber(searchParams.get("lateCount")),
       sortField: searchParams.get("sortField") ?? undefined,
@@ -60,14 +64,14 @@ export async function GET(request: Request) {
     const header = [
       "ID",
       "Name",
-      "Email",
-      "Phone",
+      ...(isViewer ? [] : ["Email", "Phone"]),
       "College",
       "Branch",
       "Year",
       "City",
       "Roll Number",
       "Status",
+      "Rank",
       "Total Points",
       "Tasks Completed",
       "Registered At",
@@ -77,14 +81,14 @@ export async function GET(request: Request) {
       [
         p.id,
         p.name,
-        p.email,
-        p.phone ?? "",
+        ...(isViewer ? [] : [p.email, p.phone ?? ""]),
         p.college,
         p.branch ?? "",
         p.year ?? "",
         p.city ?? "",
         p.rollNumber,
         p.status,
+        p.rank ?? "",
         p.totalPoints,
         p.tasksCompleted,
         p.createdAt,

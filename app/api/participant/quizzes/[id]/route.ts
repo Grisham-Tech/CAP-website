@@ -26,11 +26,12 @@ export async function GET(
     const { id: taskId } = await params;
     const repo = getRepository();
 
-    // startQuiz validates the task is Live, the deadline has not passed, and the
-    // participant has not already attempted it. The returned quiz has no answer key.
-    const quiz = await repo.startQuiz(taskId, session.participantId);
+    // startQuiz validates the task is Live, assigned, deadline has not passed, and the
+    // participant has not completed it. It persists startedAt server-side and strips answer keys.
+    const started = await repo.startQuiz(taskId, session.participantId);
+    const { startedAt, expiresAt, ...quiz } = started;
 
-    return Response.json({ quiz });
+    return Response.json({ quiz, startedAt, expiresAt });
   } catch (error) {
     return jsonError(error);
   }

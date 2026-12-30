@@ -50,35 +50,6 @@ const benefits: BenefitCardItem[] = [
   { id: "fallback-merch", icon: "merch", title: "Sponsor goodies and resources", description: "Get goodies, merchandise and learning resources from sponsors.", tier: "included", displayOrder: 10, status: "published", requiresConfirmation: false },
 ];
 
-const PROGRAM_INFO_FIELDS = [
-  ["duration", "PROGRAM DURATION"],
-  ["hours_per_week", "HOURS PER WEEK"],
-  ["tasks_per_week", "TASKS PER WEEK"],
-  ["eligibility", "ELIGIBILITY"],
-  ["rewards", "REWARDS"],
-  ["contact", "CONTACT"],
-] as const;
-
-function formatMilestoneRange(startDate?: string | null, endDate?: string | null): string {
-  const formatDate = (value?: string | null) => {
-    if (!value) return null;
-    const timestamp = Date.parse(value);
-    if (Number.isNaN(timestamp)) return null;
-    return new Intl.DateTimeFormat("en-IN", {
-      timeZone: "Asia/Kolkata",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-    }).format(timestamp);
-  };
-
-  const start = formatDate(startDate);
-  const end = formatDate(endDate);
-  if (!start && !end) return "DATES TO BE ANNOUNCED";
-  if (start && end && start !== end) return `${start} — ${end}`;
-  return start ?? end ?? "DATES TO BE ANNOUNCED";
-}
-
 type FaqGroup = { id: string; label: string; questions: [string, string][] };
 
 const FAQ_GROUP_ORDER = ["about", "benefits", "tasks", "points", "updates"] as const;
@@ -314,19 +285,6 @@ export default function Home() {
       benefit.status === "published" &&
       (benefit.tier !== "merit_based" || !benefit.requiresConfirmation || Boolean(benefit.confirmedAt))
     )
-    .sort((a, b) => a.displayOrder - b.displayOrder);
-  const programInfo = PROGRAM_INFO_FIELDS.map(([key, label]) => {
-    const item = publicContent?.programInfo?.[key];
-    return {
-      key,
-      label,
-      value: !item || item.status === "placeholder" || !item.value.trim()
-        ? "To be announced"
-        : item.value,
-    };
-  });
-  const visibleMilestones = [...(publicContent?.milestones ?? [])]
-    .filter((milestone) => milestone.status === "published")
     .sort((a, b) => a.displayOrder - b.displayOrder);
   const visibleTestimonials = [...(publicContent?.testimonials ?? [])]
     .filter((testimonial) => testimonial.status === "published" && testimonial.consentStatus === "granted")
@@ -775,7 +733,8 @@ export default function Home() {
         <button className="menu-toggle" aria-label={menuOpen ? "Close navigation" : "Open navigation"} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? "×" : "☰"}</button>
         <nav className={menuOpen ? "main-nav nav-open" : "main-nav"} aria-label="Main navigation" onClick={() => setMenuOpen(false)}>
           <a href="#about">ABOUT CAP</a><a href="#journey">HOW IT WORKS</a><a href="#missions">WHAT YOU’LL DO</a><a href="#faq">FAQ</a>
-          <a className="nav-join" href="/portal/signup">REGISTER NOW <Arrow diagonal /></a>
+          <a className="nav-join" href="/portal/signup">REGISTER <Arrow diagonal /></a>
+          <a className="nav-join" href="/portal/login">LOGIN <Arrow diagonal /></a>
         </nav>
       </header>
 
@@ -798,14 +757,6 @@ export default function Home() {
           <p className="overline">CAMPUS AMBASSADOR PROGRAM</p>
           <h2>What is <em>CAP<span className="h2-mark">?</span></em></h2>
           <div className="program-intro"><p>CAP is a student ambassador program that helps bring entrepreneurship activities to more college campuses. Ambassadors take part in outreach, create content, support events and complete quizzes. Participants can submit their work, receive feedback and track their progress.</p><a className="text-link" href="#journey">HOW THE PROGRAM WORKS <Arrow /></a></div>
-        </div>
-        <div className="cms-program-grid" aria-label="Program information">
-          {programInfo.map((item) => (
-            <article className="cms-program-card" key={item.key}>
-              <span>{item.label}</span>
-              <p>{item.value}</p>
-            </article>
-          ))}
         </div>
       </section>
 
@@ -832,25 +783,6 @@ export default function Home() {
               })}
             </div>
           </div>
-          {visibleMilestones.length > 0 && (
-            <div className="cms-milestones">
-              <div className="timeline-heading">
-                <span>PROGRAM TIMELINE</span>
-                <span>{visibleMilestones.length} PHASES</span>
-              </div>
-              <div className="cms-milestone-grid">
-                {visibleMilestones.map((milestone, index) => (
-                  <article className="cms-milestone-card" key={milestone.id}>
-                    <span className="cms-milestone-index">{String(index + 1).padStart(2, "0")}</span>
-                    <span className="cms-milestone-phase">{milestone.phase}</span>
-                    <h3>{milestone.label}</h3>
-                    <p>{formatMilestoneRange(milestone.startDate, milestone.endDate)}</p>
-                    {milestone.isPeak && <span className="cms-peak-badge">PEAK WEEK</span>}
-                  </article>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       </section>
 

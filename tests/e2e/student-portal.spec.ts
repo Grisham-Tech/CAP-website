@@ -28,11 +28,18 @@ test.describe("PDF-assigned portal and public site requirements", () => {
         }),
       });
     });
+    await page.addInitScript(() => sessionStorage.setItem("cap_intro_seen", "true"));
 
     await page.goto("/#benefits");
     await expect(page.getByRole("heading", { name: "Free E-Summit 2026 passes" }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "One-to-one mentorship" })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Get featured" })).toHaveCount(0);
+
+    await page.goto("/");
+    await expect(page.locator(".cms-program-grid")).toHaveCount(0);
+    await expect(page.locator(".cms-milestones")).toHaveCount(0);
+    await expect(page.getByRole("link", { name: /REGISTER/ }).first()).toBeVisible();
+    await expect(page.getByRole("link", { name: /LOGIN/ }).first()).toBeVisible();
   });
 
   test("homepage hides the outdated applications-opening announcement but keeps current notices", async ({ page }) => {
@@ -309,6 +316,7 @@ test.describe("PDF-assigned portal and public site requirements", () => {
 
     page.on("dialog", (dialog) => void dialog.accept());
     await page.goto("/portal/dashboard");
+    await expect(page.getByRole("link", { name: "Public Leaderboard" })).toHaveAttribute("href", "/#leaderboard");
     await page.getByRole("button", { name: "Start Quiz" }).click();
     await page.getByLabel("Alpha").check();
     await page.getByLabel("Gamma").check();

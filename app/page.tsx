@@ -235,6 +235,7 @@ export default function Home() {
   const [activeJourneyStep, setActiveJourneyStep] = useState<string | null>(null);
   const [publicContent, setPublicContent] = useState<PublicContent | null>(null);
   const [publicLeaderboard, setPublicLeaderboard] = useState<LeaderboardResult | null>(null);
+  const [participantAuthenticated, setParticipantAuthenticated] = useState(false);
   const faqRef = useRef<HTMLElement>(null);
   const worldtreeRef = useRef<HTMLDivElement>(null);
   const dustCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -244,6 +245,16 @@ export default function Home() {
   // Public CMS content + leaderboard (falls back to the static copy below on failure).
   useEffect(() => {
     let cancelled = false;
+
+    void (async () => {
+      try {
+        const response = await fetch("/api/participant/me");
+        const data = await response.json();
+        if (!cancelled) setParticipantAuthenticated(Boolean(data.authenticated && data.participant));
+      } catch {
+        if (!cancelled) setParticipantAuthenticated(false);
+      }
+    })();
 
     void (async () => {
       try {
@@ -733,8 +744,14 @@ export default function Home() {
         <button className="menu-toggle" aria-label={menuOpen ? "Close navigation" : "Open navigation"} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? "×" : "☰"}</button>
         <nav className={menuOpen ? "main-nav nav-open" : "main-nav"} aria-label="Main navigation" onClick={() => setMenuOpen(false)}>
           <a href="#about">ABOUT CAP</a><a href="#journey">HOW IT WORKS</a><a href="#missions">WHAT YOU’LL DO</a><a href="#faq">FAQ</a>
-          <a className="nav-join" href="/portal/signup">REGISTER <Arrow diagonal /></a>
-          <a className="nav-join" href="/portal/login">LOGIN <Arrow diagonal /></a>
+          {participantAuthenticated ? (
+            <a className="nav-join" href="/portal/dashboard">DASHBOARD <Arrow diagonal /></a>
+          ) : (
+            <>
+              <a className="nav-join" href="/portal/signup">REGISTER <Arrow diagonal /></a>
+              <a className="nav-join" href="/portal/login">LOGIN <Arrow diagonal /></a>
+            </>
+          )}
         </nav>
       </header>
 

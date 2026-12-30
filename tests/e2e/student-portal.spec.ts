@@ -28,6 +28,16 @@ test.describe("PDF-assigned portal and public site requirements", () => {
         }),
       });
     });
+    await page.route("**/api/participant/me", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          authenticated: true,
+          participant: { id: "participant-1", name: "Student", status: "Active" },
+        }),
+      });
+    });
     await page.addInitScript(() => sessionStorage.setItem("cap_intro_seen", "true"));
 
     await page.goto("/#benefits");
@@ -38,8 +48,7 @@ test.describe("PDF-assigned portal and public site requirements", () => {
     await page.goto("/");
     await expect(page.locator(".cms-program-grid")).toHaveCount(0);
     await expect(page.locator(".cms-milestones")).toHaveCount(0);
-    await expect(page.getByRole("link", { name: /REGISTER/ }).first()).toBeVisible();
-    await expect(page.getByRole("link", { name: /LOGIN/ }).first()).toBeVisible();
+    await expect(page.getByRole("link", { name: /DASHBOARD/ }).first()).toBeVisible();
   });
 
   test("homepage hides the outdated applications-opening announcement but keeps current notices", async ({ page }) => {
@@ -317,6 +326,7 @@ test.describe("PDF-assigned portal and public site requirements", () => {
     page.on("dialog", (dialog) => void dialog.accept());
     await page.goto("/portal/dashboard");
     await expect(page.getByRole("link", { name: "Public Leaderboard" })).toHaveAttribute("href", "/#leaderboard");
+    await expect(page.getByRole("link", { name: "Public Leaderboard" })).toHaveAttribute("target", "_blank");
     await page.getByRole("button", { name: "Start Quiz" }).click();
     await page.getByLabel("Alpha").check();
     await page.getByLabel("Gamma").check();

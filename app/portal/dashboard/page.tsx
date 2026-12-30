@@ -484,7 +484,13 @@ export default function StudentDashboardPage() {
             <span style={{ color: "#d1d5db", fontFamily: "monospace" }}>{participant.rollNumber}</span>
           </div>
 
-          <Link href="/#leaderboard" className={styles.buttonSecondary} style={{ padding: "8px 12px", fontSize: 12 }}>
+          <Link
+            href="/#leaderboard"
+            target="_blank"
+            rel="noopener noreferrer"
+            className={styles.buttonSecondary}
+            style={{ padding: "8px 12px", fontSize: 12 }}
+          >
             Public Leaderboard ↗
           </Link>
 

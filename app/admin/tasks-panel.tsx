@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { Task } from "@/lib/admin/types";
 import type {
   ExtensionItem,
+  QuizDetail,
   RetroactiveTaskApplyResult,
   RetroactiveTaskPreview,
   TaskReport,
@@ -122,13 +123,27 @@ export default function TasksPanel({ canManage }: Props) {
   const [retroPreview, setRetroPreview] = useState<RetroactiveTaskPreview | null>(null);
   const [retroReason, setRetroReason] = useState("");
   const [retroBusy, setRetroBusy] = useState(false);
+  const [quizMetaByTask, setQuizMetaByTask] = useState<
+    Record<string, { questionCount: number; totalPoints: number }>
+  >({});
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const result = await request<{ tasks: Task[] }>("/api/admin/tasks");
-      setTasks(result.tasks);
+      const [tasksRes, quizzesRes] = await Promise.all([
+        request<{ tasks: Task[] }>("/api/admin/tasks"),
+        request<{ quizzes: QuizDetail[] }>("/api/admin/quizzes").catch(() => ({ quizzes: [] })),
+      ]);
+      setTasks(tasksRes.tasks);
+      const nextMeta: Record<string, { questionCount: number; totalPoints: number }> = {};
+      for (const q of quizzesRes.quizzes) {
+        nextMeta[q.taskId] = {
+          questionCount: q.questions.length,
+          totalPoints: q.questions.reduce((sum, item) => sum + (item.points || 0), 0),
+        };
+      }
+      setQuizMetaByTask(nextMeta);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load tasks.");
     } finally {
@@ -259,12 +274,29 @@ export default function TasksPanel({ canManage }: Props) {
       setError("Please specify a scheduled release time.");
       return;
     }
+    if (
+      creating &&
+      form.state === "Live" &&
+      (form.type === "quiz" || form.type === "both")
+    ) {
+      setError("Create the task as Draft first, add questions in Quiz Builder, then publish it.");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
+      let createdQuizTask: Task | null = null;
       if (creating) {
-        await request("/api/admin/tasks", { method: "POST", body: JSON.stringify(toPayload()) });
-        setNotice(`Created task "${form.title}".`);
+        const created = await request<{ task: Task }>("/api/admin/tasks", {
+          method: "POST",
+          body: JSON.stringify(toPayload()),
+        });
+        if (created.task && (created.task.type === "quiz" || created.task.type === "both")) {
+          createdQuizTask = created.task;
+          setNotice(`Created "${form.title}". Add your quiz questions below before publishing.`);
+        } else {
+          setNotice(`Created task "${form.title}".`);
+        }
       } else if (editing) {
         await request(`/api/admin/tasks/${editing.id}`, {
           method: "PATCH",
@@ -274,6 +306,9 @@ export default function TasksPanel({ canManage }: Props) {
       }
       closeModal();
       await load();
+      if (createdQuizTask) {
+        setQuizTask(createdQuizTask);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to save task.");
     } finally {
@@ -283,6 +318,15 @@ export default function TasksPanel({ canManage }: Props) {
 
   const changeState = async (task: Task, state: string) => {
     setError(null);
+    if (
+      state === "Live" &&
+      (task.type === "quiz" || task.type === "both") &&
+      (quizMetaByTask[task.id]?.questionCount ?? 0) === 0
+    ) {
+      setError(`Add at least one quiz question in Quiz Builder before publishing "${task.title}".`);
+      setQuizTask(task);
+      return;
+    }
     try {
       await request(`/api/admin/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ state }) });
       setNotice(`"${task.title}" is now ${state}.`);
@@ -500,7 +544,20 @@ export default function TasksPanel({ canManage }: Props) {
                       <strong>{task.title}</strong>
                       <small>{task.id}</small>
                     </td>
-                    <td>{task.type === "both" ? "Proof + quiz" : task.type === "quiz" ? "Quiz" : "Proof link"}</td>
+                    <td>
+                      {task.type === "both" ? "Proof + quiz" : task.type === "quiz" ? "Quiz" : "Proof link"}
+                      {(task.type === "quiz" || task.type === "both") && (
+                        quizMetaByTask[task.id]?.questionCount ? (
+                          <small style={{ display: "block", color: "#0f766e" }}>
+                            {quizMetaByTask[task.id].questionCount} Q · {quizMetaByTask[task.id].totalPoints} pts
+                          </small>
+                        ) : (
+                          <small style={{ display: "block", color: "#b45309" }}>
+                            No quiz questions yet
+                          </small>
+                        )
+                      )}
+                    </td>
                     <td>
                       <span className={`${styles.badge} ${stateBadge(task.state ?? "Draft")}`}>{task.state ?? "Draft"}</span>
                       {task.state === "Scheduled" && task.scheduledAt && (
@@ -1176,7 +1233,10 @@ export default function TasksPanel({ canManage }: Props) {
           task={quizTask}
           canManage={canManage}
           onClose={() => setQuizTask(null)}
-          onSaved={(msg) => setNotice(msg)}
+          onSaved={(msg) => {
+            setNotice(msg);
+            void load();
+          }}
         />
       )}
     </div>

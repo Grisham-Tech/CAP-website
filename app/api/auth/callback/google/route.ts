@@ -92,29 +92,17 @@ export async function GET(request: Request) {
       );
     };
 
-    // 5a. Handle Signup OAuth Flow (new registration via Google)
-    if (isSignup) {
-      // Redirect to the registration form with email + name pre-filled and a
-      // short-lived signed token proving this email was verified by Google.
-      const regUrl = new URL("/portal/register", request.url);
-      regUrl.searchParams.set("email", profile.email);
-      regUrl.searchParams.set("name", profile.name);
-
-      const response = NextResponse.redirect(regUrl);
-      setSignupVerification(response);
-      clearOAuthCookies(response);
-      return response;
-    }
-
-    // 5b. Handle Participant OAuth Login Flow
-    if (isParticipant) {
+    // 5. Handle Participant / Signup OAuth Flow
+    if (isSignup || isParticipant) {
       const participant = await findParticipant(profile.email);
       if (!participant) {
-        // Participant not found — let them complete registration with this verified Google email
+        // Not registered yet — send to the registration form with Google-verified email + name
         const regUrl = new URL("/portal/register", request.url);
         regUrl.searchParams.set("email", profile.email);
         regUrl.searchParams.set("name", profile.name);
-        regUrl.searchParams.set("notice", "not_registered");
+        if (isParticipant) {
+          regUrl.searchParams.set("notice", "not_registered");
+        }
 
         const response = NextResponse.redirect(regUrl);
         setSignupVerification(response);
@@ -122,7 +110,7 @@ export async function GET(request: Request) {
         return response;
       }
 
-      // Generate signed participant session token (30 days validity)
+      // Already registered (even if they clicked "Sign up"): sign them in directly
       const sessionToken = createParticipantSessionToken({
         participantId: participant.id,
         email: participant.email,
@@ -140,7 +128,6 @@ export async function GET(request: Request) {
         secure: process.env.NODE_ENV === "production",
       });
 
-      // Any previous signup verification is no longer needed
       response.cookies.set(PARTICIPANT_SIGNUP_COOKIE_NAME, "", {
         path: "/",
         httpOnly: true,

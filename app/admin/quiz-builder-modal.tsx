@@ -86,7 +86,7 @@ export default function QuizBuilderModal({ task, canManage, onClose, onSaved }: 
     return sum + (Number.isFinite(pts) && pts > 0 ? pts : 0);
   }, 0);
 
-  const proofMaxPoints = task.type === "both" ? Math.max(0, task.maxPoints - quizTotalPoints) : 0;
+  const hybridMaxTotal = task.type === "both" ? task.maxPoints + quizTotalPoints : task.maxPoints;
 
   const updateQuestion = (idx: number, patch: Partial<EditableQuestion>) => {
     setQuestions((prev) => prev.map((q, i) => (i === idx ? { ...q, ...patch } : q)));
@@ -228,7 +228,7 @@ export default function QuizBuilderModal({ task, canManage, onClose, onSaved }: 
             <h3>Quiz Builder — {task.title}</h3>
             <p>
               {task.type === "both"
-                ? `Hybrid task: Quiz total ${quizTotalPoints} pts · Proof max ${proofMaxPoints} pts · Task max ${task.maxPoints} pts`
+                ? `Hybrid task: Quiz ${quizTotalPoints} pts (auto) + Proof up to ${task.maxPoints} pts = ${hybridMaxTotal} max total`
                 : `Quiz total: ${quizTotalPoints} pts · Task max: ${task.maxPoints} pts`}
             </p>
           </div>
@@ -239,10 +239,9 @@ export default function QuizBuilderModal({ task, canManage, onClose, onSaved }: 
 
         <div className={styles.modalBody}>
           {error && <div className={styles.error}>{error}</div>}
-          {quizTotalPoints > task.maxPoints && (
+          {task.type === "quiz" && quizTotalPoints !== task.maxPoints && (
             <div className={styles.error}>
-              Warning: Quiz points ({quizTotalPoints}) exceed task max points ({task.maxPoints}).
-              {task.type === "both" ? " Proof max points will be clamped to 0." : ""}
+              Note: Quiz question points ({quizTotalPoints}) differ from task max points ({task.maxPoints}). Students are scored out of {quizTotalPoints} pts.
             </div>
           )}
 

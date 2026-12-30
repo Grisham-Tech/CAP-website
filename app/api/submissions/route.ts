@@ -1,4 +1,4 @@
-import { assertSameOrigin, jsonError, readBody } from "@/lib/admin/http";
+import { assertSameOrigin, ensureDynamicConnection, jsonError, readBody } from "@/lib/admin/http";
 import { submitSubmission } from "@/lib/admin/store";
 import { ApiError, getParticipantSession } from "@/lib/admin/auth";
 import { requireActiveParticipant } from "@/lib/admin/participant-access";
@@ -6,6 +6,7 @@ import { checkRateLimit, getClientIp } from "@/lib/admin/rate-limit";
 import { parseStrict, submitSchema } from "@/lib/admin/schemas";
 
 export async function POST(request: Request) {
+  await ensureDynamicConnection();
   try {
     assertSameOrigin(request);
 

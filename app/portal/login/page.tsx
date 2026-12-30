@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
 import { getParticipantLandingPath } from "@/lib/portal/routes";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 function LoginContent() {
   const router = useRouter();
@@ -37,6 +38,7 @@ function LoginContent() {
       <div className={styles.card}>
         {/* Header */}
         <div className={styles.header}>
+          <ECellLogoMark variant="header" priority />
           <h1 className={styles.title}>Participant Portal</h1>
           <p className={styles.subtitle}>
             Campus Ambassador Program &bull; E-Cell IIT BHU
@@ -112,7 +114,14 @@ function LoginContent() {
 
 export default function StudentLoginPage() {
   return (
-    <Suspense fallback={<div className={styles.authPage}><div className={styles.card} style={{ textAlign: "center", color: "#94a3b8" }}>Loading portal...</div></div>}>
+    <Suspense
+      fallback={
+        <div className={styles.authPage}>
+          <ECellLogoMark variant="badge" loading priority />
+          <p style={{ color: "#9ca3af", fontSize: 14 }}>Loading portal...</p>
+        </div>
+      }
+    >
       <LoginContent />
     </Suspense>
   );

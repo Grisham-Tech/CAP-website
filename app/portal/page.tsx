@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import styles from "./portal.module.css";
 import { getParticipantLandingPath } from "@/lib/portal/routes";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 export default function PortalIndex() {
   const router = useRouter();
@@ -27,7 +28,7 @@ export default function PortalIndex() {
 
   return (
     <div className={styles.authPage}>
-      <div className={styles.badge}>✦</div>
+      <ECellLogoMark variant="badge" loading priority />
       <p style={{ color: "#9ca3af", fontSize: 14 }}>Connecting to Campus Ambassador Portal...</p>
     </div>
   );

@@ -412,6 +412,7 @@ export class MemoryRepository implements SubmissionsRepository {
 
     const counts = {
       all: rows.length,
+      submitted: rows.filter((row) => row.rowStatus !== "missing").length,
       pending_review: rows.filter((row) => row.rowStatus === "pending_review").length,
       approved: rows.filter((row) => row.rowStatus === "approved").length,
       needs_changes: rows.filter((row) => row.rowStatus === "needs_changes").length,
@@ -421,7 +422,13 @@ export class MemoryRepository implements SubmissionsRepository {
     };
 
     if (query.status && query.status !== "all") {
-      rows = rows.filter((row) => (query.status === "late" ? row.timing.isLate : row.rowStatus === query.status));
+      rows = rows.filter((row) =>
+        query.status === "submitted"
+          ? row.rowStatus !== "missing"
+          : query.status === "late"
+            ? row.timing.isLate
+            : row.rowStatus === query.status
+      );
     }
 
     rows.sort(

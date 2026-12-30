@@ -5,6 +5,7 @@ import { isGoogleOAuthConfigured } from "@/lib/admin/google-oauth";
 import { getSession } from "@/lib/admin/auth";
 import { redirect } from "next/navigation";
 import styles from "./login.module.css";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 interface PageProps {
   searchParams: Promise<{
@@ -85,6 +86,7 @@ export default function AdminLoginPage({ searchParams }: PageProps) {
       <div className={styles.card}>
         {/* Header */}
         <div className={styles.header}>
+          <ECellLogoMark variant="header" priority />
           <h1 className={styles.title}>Admin Portal</h1>
           <p className={styles.subtitle}>
             Campus Ambassador Program &bull; E-Cell IIT BHU

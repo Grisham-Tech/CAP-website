@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
 import { getParticipantLandingPath } from "@/lib/portal/routes";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 function SignupContent() {
   const router = useRouter();
@@ -33,9 +34,8 @@ function SignupContent() {
   if (checking) {
     return (
       <div className={styles.authPage}>
-        <div className={styles.card} style={{ textAlign: "center", color: "#94a3b8" }}>
-          Loading…
-        </div>
+        <ECellLogoMark variant="badge" loading priority />
+        <p style={{ color: "#9ca3af", fontSize: 14 }}>Loading…</p>
       </div>
     );
   }
@@ -49,6 +49,7 @@ function SignupContent() {
 
         {/* Header */}
         <div className={styles.header}>
+          <ECellLogoMark variant="header" priority />
           <h1 className={styles.title}>Campus Ambassador Program</h1>
         </div>
 
@@ -112,9 +113,8 @@ export default function SignupPage() {
     <Suspense
       fallback={
         <div className={styles.authPage}>
-          <div className={styles.card} style={{ textAlign: "center", color: "#94a3b8" }}>
-            Loading…
-          </div>
+          <ECellLogoMark variant="badge" loading priority />
+          <p style={{ color: "#9ca3af", fontSize: 14 }}>Loading…</p>
         </div>
       }
     >

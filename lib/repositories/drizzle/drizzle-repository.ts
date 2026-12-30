@@ -372,6 +372,7 @@ export class DrizzleRepository implements SubmissionsRepository {
     const [countsResult] = await this.db
       .select({
         countAll: sql<number>`count(*)::int`,
+        countSubmitted: sql<number>`count(case when ${schema.submissions.id} is not null then 1 end)::int`,
         countPending: sql<number>`count(case when ${schema.submissions.id} is not null and ${schema.submissions.reviewStatus} = 'pending_review' then 1 end)::int`,
         countApproved: sql<number>`count(case when ${schema.submissions.id} is not null and ${schema.submissions.reviewStatus} = 'approved' then 1 end)::int`,
         countNeedsChanges: sql<number>`count(case when ${schema.submissions.id} is not null and ${schema.submissions.reviewStatus} = 'needs_changes' then 1 end)::int`,
@@ -393,6 +394,7 @@ export class DrizzleRepository implements SubmissionsRepository {
 
     const counts = {
       all: countsResult?.countAll ?? 0,
+      submitted: countsResult?.countSubmitted ?? 0,
       pending_review: countsResult?.countPending ?? 0,
       approved: countsResult?.countApproved ?? 0,
       needs_changes: countsResult?.countNeedsChanges ?? 0,
@@ -404,7 +406,9 @@ export class DrizzleRepository implements SubmissionsRepository {
     // Filter by status tab if selected
     const rowConditions = [...conditions];
     if (query.status && query.status !== "all") {
-      if (query.status === "missing") {
+      if (query.status === "submitted") {
+        rowConditions.push(isNotNull(schema.submissions.id));
+      } else if (query.status === "missing") {
         rowConditions.push(isNull(schema.submissions.id));
       } else if (query.status === "late") {
         rowConditions.push(
@@ -726,35 +730,69 @@ export class DrizzleRepository implements SubmissionsRepository {
     const [sub] = await this.db.select().from(schema.submissions).where(eq(schema.submissions.id, id));
     if (!sub) throw new ApiError(404, "NOT_FOUND", "Submission was not found.");
 
-    const [part] = await this.db
-      .select()
-      .from(schema.participants)
-      .where(eq(schema.participants.id, sub.participantId));
-    const [task] = await this.db.select().from(schema.tasks).where(eq(schema.tasks.id, sub.taskId));
-    const reviewer = sub.assignedReviewerId
-      ? (
-        await this.db
-          .select()
-          .from(schema.adminUsers)
-          .where(eq(schema.adminUsers.id, sub.assignedReviewerId))
-      )[0]
-      : null;
-
-    const versions = await this.db
-      .select()
-      .from(schema.submissionVersions)
-      .where(eq(schema.submissionVersions.submissionId, id))
-      .orderBy(schema.submissionVersions.versionNo);
-
-    const reviews = await this.db
-      .select({
-        review: schema.reviews,
-        reviewer: schema.adminUsers,
-      })
-      .from(schema.reviews)
-      .innerJoin(schema.adminUsers, eq(schema.reviews.reviewerId, schema.adminUsers.id))
-      .where(eq(schema.reviews.submissionId, id))
-      .orderBy(schema.reviews.reviewedAt);
+    const [
+      [part],
+      [task],
+      reviewerRows,
+      versions,
+      reviews,
+      duplicateLinks,
+      partSubs,
+      [assignment],
+    ] = await Promise.all([
+      this.db
+        .select()
+        .from(schema.participants)
+        .where(eq(schema.participants.id, sub.participantId)),
+      this.db.select().from(schema.tasks).where(eq(schema.tasks.id, sub.taskId)),
+      sub.assignedReviewerId
+        ? this.db
+            .select()
+            .from(schema.adminUsers)
+            .where(eq(schema.adminUsers.id, sub.assignedReviewerId))
+        : Promise.resolve([]),
+      this.db
+        .select()
+        .from(schema.submissionVersions)
+        .where(eq(schema.submissionVersions.submissionId, id))
+        .orderBy(schema.submissionVersions.versionNo),
+      this.db
+        .select({
+          review: schema.reviews,
+          reviewer: schema.adminUsers,
+        })
+        .from(schema.reviews)
+        .innerJoin(schema.adminUsers, eq(schema.reviews.reviewerId, schema.adminUsers.id))
+        .where(eq(schema.reviews.submissionId, id))
+        .orderBy(schema.reviews.reviewedAt),
+      this.db
+        .select({
+          id: schema.submissions.id,
+          participantId: schema.submissions.participantId,
+          participantName: schema.participants.name,
+        })
+        .from(schema.submissions)
+        .innerJoin(schema.participants, eq(schema.participants.id, schema.submissions.participantId))
+        .where(and(eq(schema.submissions.linkKey, sub.linkKey), sql`${schema.submissions.id} != ${sub.id}`)),
+      this.db
+        .select({
+          id: schema.submissions.id,
+          linkKey: schema.submissions.linkKey,
+          reviewStatus: schema.submissions.reviewStatus,
+        })
+        .from(schema.submissions)
+        .where(eq(schema.submissions.participantId, sub.participantId)),
+      this.db
+        .select()
+        .from(schema.taskAssignments)
+        .where(
+          and(
+            eq(schema.taskAssignments.taskId, sub.taskId),
+            eq(schema.taskAssignments.participantId, sub.participantId)
+          )
+        ),
+    ]);
+    const reviewer = reviewerRows[0] ?? null;
 
     // Build timeline history
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -820,56 +858,42 @@ export class DrizzleRepository implements SubmissionsRepository {
       label: isLate ? `Late by ${sub.penaltyDays} day${sub.penaltyDays === 1 ? "" : "s"}` : "On time",
     };
 
-    const duplicateLinks = await this.db
-      .select({
-        id: schema.submissions.id,
-        participantId: schema.submissions.participantId,
-        participantName: schema.participants.name,
-      })
-      .from(schema.submissions)
-      .innerJoin(schema.participants, eq(schema.participants.id, schema.submissions.participantId))
-      .where(and(eq(schema.submissions.linkKey, sub.linkKey), sql`${schema.submissions.id} != ${sub.id}`));
-
     const duplicateNotice = duplicateLinks.length > 0 ? {
       otherParticipantId: duplicateLinks[0].participantId,
       otherParticipantName: duplicateLinks[0].participantName,
     } : null;
 
-    const partSubs = await this.db
-      .select({
-        id: schema.submissions.id,
-        linkKey: schema.submissions.linkKey,
-        reviewStatus: schema.submissions.reviewStatus,
-      })
-      .from(schema.submissions)
-      .where(eq(schema.submissions.participantId, part.id));
+    const rejectionsCount = partSubs.filter(
+      (ps: { reviewStatus: string }) => ps.reviewStatus === "rejected"
+    ).length;
+    const partLinkKeys = Array.from(
+      new Set(
+        partSubs
+          .map((ps: { linkKey: string | null }) => ps.linkKey)
+          .filter((k: string | null): k is string => Boolean(k))
+      )
+    );
     let duplicateFlagsCount = 0;
-    let rejectionsCount = 0;
-    for (const ps of partSubs) {
-      if (ps.reviewStatus === "rejected") rejectionsCount++;
-      if (ps.linkKey) {
-        const dup = await this.db
-          .select({ id: schema.submissions.id })
-          .from(schema.submissions)
-          .where(and(eq(schema.submissions.linkKey, ps.linkKey), sql`${schema.submissions.participantId} != ${part.id}`))
-          .limit(1);
-        if (dup.length > 0) duplicateFlagsCount++;
-      }
+    if (partLinkKeys.length > 0) {
+      const otherDupRows = await this.db
+        .select({ linkKey: schema.submissions.linkKey })
+        .from(schema.submissions)
+        .where(
+          and(
+            inArray(schema.submissions.linkKey, partLinkKeys),
+            sql`${schema.submissions.participantId} != ${part.id}`
+          )
+        );
+      const dupKeySet = new Set(otherDupRows.map((r: { linkKey: string }) => r.linkKey));
+      duplicateFlagsCount = partSubs.filter(
+        (ps: { linkKey: string | null }) => ps.linkKey && dupKeySet.has(ps.linkKey)
+      ).length;
     }
     const participantStats = { duplicateFlagsCount, rejectionsCount };
 
     const canAct =
       user.role === "super_admin" || !sub.assignedReviewerId || sub.assignedReviewerId === user.id;
 
-    const [assignment] = await this.db
-      .select()
-      .from(schema.taskAssignments)
-      .where(
-        and(
-          eq(schema.taskAssignments.taskId, task.id),
-          eq(schema.taskAssignments.participantId, part.id)
-        )
-      );
     const effectiveDeadline = assignment
       ? assignment.effectiveDeadlineAt.toISOString()
       : task.deadline.toISOString();
@@ -1507,19 +1531,49 @@ export class DrizzleRepository implements SubmissionsRepository {
   }
 
   public async submit(params: SubmitParams): Promise<SubmissionDetail> {
-    return this.runInTx(async (txRepo) => {
+    const submissionId = await this.runInTx(async (txRepo) => {
       const { isValid, linkKey, error } = validateAndExtractDriveKey(params.driveLink);
       if (!isValid || !linkKey) {
         throw new ApiError(422, "INVALID_DRIVE_LINK", error || "A valid Google Drive URL is required.");
       }
 
-      const [part] = await txRepo.db
-        .select()
-        .from(schema.participants)
-        .where(eq(schema.participants.id, params.participantId));
-      if (!part) throw new ApiError(404, "NOT_FOUND", "Participant was not found.");
+      const [[part], [task], [existing], [activeExt], [assignment]] = await Promise.all([
+        txRepo.db
+          .select()
+          .from(schema.participants)
+          .where(eq(schema.participants.id, params.participantId)),
+        txRepo.db.select().from(schema.tasks).where(eq(schema.tasks.id, params.taskId)),
+        txRepo.db
+          .select()
+          .from(schema.submissions)
+          .where(
+            and(
+              eq(schema.submissions.taskId, params.taskId),
+              eq(schema.submissions.participantId, params.participantId)
+            )
+          ),
+        txRepo.db
+          .select()
+          .from(schema.extensions)
+          .where(
+            and(
+              eq(schema.extensions.taskId, params.taskId),
+              eq(schema.extensions.participantId, params.participantId),
+              isNull(schema.extensions.revokedAt)
+            )
+          ),
+        txRepo.db
+          .select()
+          .from(schema.taskAssignments)
+          .where(
+            and(
+              eq(schema.taskAssignments.taskId, params.taskId),
+              eq(schema.taskAssignments.participantId, params.participantId)
+            )
+          ),
+      ]);
 
-      const [task] = await txRepo.db.select().from(schema.tasks).where(eq(schema.tasks.id, params.taskId));
+      if (!part) throw new ApiError(404, "NOT_FOUND", "Participant was not found.");
       if (!task) throw new ApiError(404, "NOT_FOUND", "Task was not found.");
       if (task.type === "quiz") {
         throw new ApiError(422, "INVALID_TASK_TYPE", "Quiz tasks cannot be submitted via Drive link.");
@@ -1531,15 +1585,6 @@ export class DrizzleRepository implements SubmissionsRepository {
         throw new ApiError(403, "FORBIDDEN", "This task is not assigned to you.");
       }
 
-      const [existing] = await txRepo.db
-        .select()
-        .from(schema.submissions)
-        .where(
-          and(
-            eq(schema.submissions.taskId, params.taskId),
-            eq(schema.submissions.participantId, params.participantId)
-          )
-        );
       if (existing) {
         if (existing.reviewStatus === "needs_changes") {
           throw new ApiError(
@@ -1550,17 +1595,6 @@ export class DrizzleRepository implements SubmissionsRepository {
         }
         throw new ApiError(409, "SUBMISSION_EXISTS", "A submission already exists for this task.");
       }
-
-      const [activeExt] = await txRepo.db
-        .select()
-        .from(schema.extensions)
-        .where(
-          and(
-            eq(schema.extensions.taskId, params.taskId),
-            eq(schema.extensions.participantId, params.participantId),
-            isNull(schema.extensions.revokedAt)
-          )
-        );
 
       const effectiveDeadline: Date = activeExt ? activeExt.newDeadline : task.deadline;
       const now = new Date();
@@ -1587,11 +1621,11 @@ export class DrizzleRepository implements SubmissionsRepository {
         cutoffDays: task.cutoffDays,
       });
 
-      const submissionId = crypto.randomUUID();
+      const createdId = crypto.randomUUID();
       const requestId = params.requestId || crypto.randomUUID();
 
       await txRepo.db.insert(schema.submissions).values({
-        id: submissionId,
+        id: createdId,
         taskId: params.taskId,
         participantId: params.participantId,
         driveLink: params.driveLink.trim(),
@@ -1616,46 +1650,38 @@ export class DrizzleRepository implements SubmissionsRepository {
         },
       });
 
-      await txRepo.db.insert(schema.submissionVersions).values({
-        id: crypto.randomUUID(),
-        submissionId,
-        versionNo: 1,
-        driveLink: params.driveLink.trim(),
-        linkKey,
-        notes: params.notes?.trim() || null,
-        submittedAt: now,
-      });
+      await Promise.all([
+        txRepo.db.insert(schema.submissionVersions).values({
+          id: crypto.randomUUID(),
+          submissionId: createdId,
+          versionNo: 1,
+          driveLink: params.driveLink.trim(),
+          linkKey,
+          notes: params.notes?.trim() || null,
+          submittedAt: now,
+        }),
+        txRepo.db.insert(schema.historyAuditLogs).values({
+          id: crypto.randomUUID(),
+          entity: "submission",
+          entityId: createdId,
+          action: "submit",
+          newValue: { versionNo: 1, driveLink: params.driveLink.trim() },
+          changedBy: params.participantId,
+          requestId,
+        }),
+        !assignment
+          ? txRepo.db.insert(schema.taskAssignments).values({
+              taskId: params.taskId,
+              participantId: params.participantId,
+              effectiveDeadlineAt: effectiveDeadline,
+            })
+          : Promise.resolve(),
+      ]);
 
-      await txRepo.db.insert(schema.historyAuditLogs).values({
-        id: crypto.randomUUID(),
-        entity: "submission",
-        entityId: submissionId,
-        action: "submit",
-        newValue: { versionNo: 1, driveLink: params.driveLink.trim() },
-        changedBy: params.participantId,
-        requestId,
-      });
-
-      // Ensure assignment exists
-      const [assignment] = await txRepo.db
-        .select()
-        .from(schema.taskAssignments)
-        .where(
-          and(
-            eq(schema.taskAssignments.taskId, params.taskId),
-            eq(schema.taskAssignments.participantId, params.participantId)
-          )
-        );
-      if (!assignment) {
-        await txRepo.db.insert(schema.taskAssignments).values({
-          taskId: params.taskId,
-          participantId: params.participantId,
-          effectiveDeadlineAt: effectiveDeadline,
-        });
-      }
-
-      return txRepo.getById(submissionId, { id: "system", name: "System", role: "super_admin", email: "" });
+      return createdId;
     });
+
+    return this.getById(submissionId, { id: "system", name: "System", role: "super_admin", email: "" });
   }
 
   public async resubmit(params: ResubmitParams): Promise<SubmissionDetail> {
@@ -2503,52 +2529,118 @@ export class DrizzleRepository implements SubmissionsRepository {
   }
 
   public async getParticipantTasks(participantId: string): Promise<ParticipantTaskView[]> {
-    const part = await this.findParticipant(participantId);
+    const [part] = await Promise.all([
+      this.findParticipant(participantId),
+      this.autoPublishScheduledTasks(),
+    ]);
     if (!part) {
       throw new ApiError(404, "NOT_FOUND", "Participant was not found.");
     }
 
-    await this.autoPublishScheduledTasks();
     const tasksRows = await this.db
       .select()
       .from(schema.tasks)
       .where(inArray(schema.tasks.state, ["Live", "Closed"]))
       .orderBy(schema.tasks.title);
+
+    if (tasksRows.length === 0) {
+      return [];
+    }
+
     const now = new Date();
+    const taskIds = tasksRows.map((t: typeof schema.tasks.$inferSelect) => t.id);
+    const quizTaskIds = tasksRows
+      .filter((t: typeof schema.tasks.$inferSelect) => t.type === "quiz" || t.type === "both")
+      .map((t: typeof schema.tasks.$inferSelect) => t.id);
+
+    const [subRows, extRows, quizRows, quizResponseRows] = await Promise.all([
+      this.db
+        .select()
+        .from(schema.submissions)
+        .where(
+          and(
+            eq(schema.submissions.participantId, participantId),
+            inArray(schema.submissions.taskId, taskIds)
+          )
+        ),
+      this.db
+        .select()
+        .from(schema.extensions)
+        .where(
+          and(
+            eq(schema.extensions.participantId, participantId),
+            isNull(schema.extensions.revokedAt),
+            inArray(schema.extensions.taskId, taskIds)
+          )
+        )
+        .orderBy(desc(schema.extensions.grantedAt)),
+      quizTaskIds.length > 0
+        ? this.db.select().from(schema.quizzes).where(inArray(schema.quizzes.taskId, quizTaskIds))
+        : Promise.resolve([]),
+      quizTaskIds.length > 0
+        ? this.db
+            .select()
+            .from(schema.quizResponses)
+            .where(
+              and(
+                eq(schema.quizResponses.participantId, participantId),
+                inArray(schema.quizResponses.taskId, quizTaskIds)
+              )
+            )
+        : Promise.resolve([]),
+    ]);
+
+    const subIds = subRows.map((s: typeof schema.submissions.$inferSelect) => s.id);
+    const histRows =
+      subIds.length > 0
+        ? await this.db
+            .select()
+            .from(schema.historyAuditLogs)
+            .where(inArray(schema.historyAuditLogs.entityId, subIds))
+            .orderBy(desc(schema.historyAuditLogs.timestamp))
+        : [];
+
+    const subByTaskId = new Map<string, typeof schema.submissions.$inferSelect>();
+    for (const s of subRows) {
+      if (!subByTaskId.has(s.taskId)) subByTaskId.set(s.taskId, s);
+    }
+
+    const extByTaskId = new Map<string, typeof schema.extensions.$inferSelect>();
+    for (const ext of extRows) {
+      if (!extByTaskId.has(ext.taskId)) extByTaskId.set(ext.taskId, ext);
+    }
+
+    const quizByTaskId = new Map<string, typeof schema.quizzes.$inferSelect>();
+    for (const q of quizRows) {
+      if (!quizByTaskId.has(q.taskId)) quizByTaskId.set(q.taskId, q);
+    }
+
+    const quizRespByTaskId = new Map<string, typeof schema.quizResponses.$inferSelect>();
+    for (const qr of quizResponseRows) {
+      if (!quizRespByTaskId.has(qr.taskId)) quizRespByTaskId.set(qr.taskId, qr);
+    }
+
+    const historyBySubId = new Map<string, (typeof schema.historyAuditLogs.$inferSelect)[]>();
+    for (const h of histRows) {
+      const list = historyBySubId.get(h.entityId);
+      if (list) list.push(h);
+      else historyBySubId.set(h.entityId, [h]);
+    }
 
     const result: ParticipantTaskView[] = [];
 
     for (const t of tasksRows) {
-      const subRows = await this.db
-        .select()
-        .from(schema.submissions)
-        .where(and(eq(schema.submissions.taskId, t.id), eq(schema.submissions.participantId, participantId)))
-        .limit(1);
-
-      const sub = subRows[0] || null;
+      const sub = subByTaskId.get(t.id) || null;
 
       let quizAttempt: QuizAttemptSummary | null = null;
       let quizMaxPoints = 0;
       if (t.type === "quiz" || t.type === "both") {
-        const [quizRow] = await this.db
-          .select()
-          .from(schema.quizzes)
-          .where(eq(schema.quizzes.taskId, t.id))
-          .limit(1);
+        const quizRow = quizByTaskId.get(t.id);
         const rawQuestions =
           quizRow && Array.isArray(quizRow.questions) ? (quizRow.questions as QuizQuestion[]) : [];
         quizMaxPoints = getQuizMaxPoints(rawQuestions);
 
-        const [qrRow] = await this.db
-          .select()
-          .from(schema.quizResponses)
-          .where(
-            and(
-              eq(schema.quizResponses.taskId, t.id),
-              eq(schema.quizResponses.participantId, participantId)
-            )
-          )
-          .limit(1);
+        const qrRow = quizRespByTaskId.get(t.id);
 
         if (qrRow && qrRow.isCompleted && quizRow) {
           const rawAnswers =
@@ -2592,19 +2684,8 @@ export class DrizzleRepository implements SubmissionsRepository {
         continue;
       }
 
-      const extRows = await this.db
-        .select()
-        .from(schema.extensions)
-        .where(
-          and(
-            eq(schema.extensions.taskId, t.id),
-            eq(schema.extensions.participantId, participantId),
-            isNull(schema.extensions.revokedAt)
-          )
-        )
-        .limit(1);
-
-      const effectiveDeadline = extRows[0] ? extRows[0].newDeadline.toISOString() : t.deadline.toISOString();
+      const extRow = extByTaskId.get(t.id);
+      const effectiveDeadline = extRow ? extRow.newDeadline.toISOString() : t.deadline.toISOString();
       const proofMaxPoints = t.type === "both" ? Math.max(0, t.maxPoints - quizMaxPoints) : t.maxPoints;
 
       const evalTime = sub?.firstSubmittedAt ? sub.firstSubmittedAt : now;
@@ -2631,13 +2712,9 @@ export class DrizzleRepository implements SubmissionsRepository {
       let reviewerFeedback: string | null = null;
       let historyItems: Submission["history"] = [];
       if (sub) {
-        const histRows = await this.db
-          .select()
-          .from(schema.historyAuditLogs)
-          .where(eq(schema.historyAuditLogs.entityId, sub.id))
-          .orderBy(desc(schema.historyAuditLogs.timestamp));
+        const subHistRows = historyBySubId.get(sub.id) ?? [];
 
-        historyItems = histRows.map(
+        historyItems = subHistRows.map(
           (h: typeof schema.historyAuditLogs.$inferSelect) => {
             const newValue = h.newValue;
 

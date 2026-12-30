@@ -4,6 +4,7 @@ import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 const YEAR_OPTIONS = ["1st Year", "2nd Year", "3rd Year", "4th Year", "5th Year", "Postgraduate"];
 
@@ -142,6 +143,7 @@ function RegisterContent() {
 
         {/* Header */}
         <div className={styles.header} style={{ marginBottom: 24 }}>
+          <ECellLogoMark variant="header" priority />
           <h1 className={styles.title}>Ambassador Registration</h1>
           <p className={styles.subtitle}>
             Join the Campus Ambassador Program (CAP) initiative for E-Cell IIT BHU.
@@ -347,13 +349,14 @@ function RegisterContent() {
 
 export default function StudentRegisterPage() {
   return (
-    <Suspense fallback={
-      <div className={styles.authPage}>
-        <div className={styles.card} style={{ textAlign: "center", color: "#94a3b8" }}>
-          Loading registration...
+    <Suspense
+      fallback={
+        <div className={styles.authPage}>
+          <ECellLogoMark variant="badge" loading priority />
+          <p style={{ color: "#9ca3af", fontSize: 14 }}>Loading registration...</p>
         </div>
-      </div>
-    }>
+      }
+    >
       <RegisterContent />
     </Suspense>
   );

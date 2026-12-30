@@ -290,6 +290,25 @@ function runReviewWorkflowTests(
       assert.equal(secondResult.finalPoints, firstResult.finalPoints);
     });
 
+    it("12. Status filter 'submitted' excludes missing rows while 'all' includes all student data", async () => {
+      const submittedOnly = await repo.list({ taskId: "task-poster", status: "submitted", pageSize: 200 }, superAdmin);
+      assert.ok(submittedOnly.counts.missing > 0, "Seed must have missing rows to verify exclusion");
+      assert.equal(submittedOnly.total, submittedOnly.counts.submitted);
+      assert.equal(submittedOnly.counts.submitted, submittedOnly.counts.all - submittedOnly.counts.missing);
+      assert.ok(submittedOnly.submissions.length > 0);
+      assert.ok(
+        submittedOnly.submissions.every((row) => row.rowStatus !== "missing" && row.id !== null),
+        "Submitted-only filter must exclude missing rows"
+      );
+
+      const allStudentData = await repo.list({ taskId: "task-poster", status: "all", pageSize: 200 }, superAdmin);
+      assert.equal(allStudentData.total, allStudentData.counts.all);
+      assert.ok(
+        allStudentData.submissions.some((row) => row.rowStatus === "missing"),
+        "'all' filter must include missing rows alongside submitted rows"
+      );
+    });
+
     it("cleans up resources", async () => {
       if (cleanupFn) await cleanupFn();
     });

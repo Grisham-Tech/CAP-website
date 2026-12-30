@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import styles from "../portal.module.css";
 import { isParticipantAccepted } from "@/lib/admin/types";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 type AccessState = "loading" | "pending" | "inactive" | "unauthenticated";
 
@@ -65,9 +66,8 @@ export default function ApplicationStatusPage() {
   if (accessState === "loading") {
     return (
       <div className={styles.authPage}>
-        <div className={styles.card} style={{ textAlign: "center" }}>
-          <div style={{ color: "#9ca3af", fontSize: 14 }}>Checking your account access…</div>
-        </div>
+        <ECellLogoMark variant="badge" loading priority />
+        <p style={{ color: "#9ca3af", fontSize: 14 }}>Checking your account access…</p>
       </div>
     );
   }

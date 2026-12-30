@@ -17,6 +17,7 @@ export interface ListSubmissionsResult {
   submissions: QueueRow[];
   counts: {
     all: number;
+    submitted: number;
     pending_review: number;
     approved: number;
     needs_changes: number;

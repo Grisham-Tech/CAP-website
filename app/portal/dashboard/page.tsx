@@ -14,6 +14,7 @@ import type {
 import { isParticipantAccepted, type Participant } from "@/lib/admin/types";
 import { areMissionsReleased, MISSIONS_RELEASE_LABEL } from "@/lib/missions-release";
 import type { ParticipantScoreBreakdown } from "@/lib/leaderboard/types";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 type QuizResult = {
   completed: true;
@@ -104,8 +105,15 @@ export default function StudentDashboardPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const meRes = await fetch("/api/participant/me");
-      const meData = await meRes.json();
+      // Launch session, tasks, and leaderboard concurrently to eliminate request waterfalls
+      const mePromise = fetch("/api/participant/me").then((r) => r.json());
+      const tasksPromise = fetch("/api/participant/tasks");
+      const leaderboardPromise = fetch("/api/leaderboard").then(async (response) => {
+        if (!response.ok) throw new Error("Leaderboard request failed.");
+        return (await response.json()) as LeaderboardResult;
+      });
+
+      const meData = await mePromise;
       if (!meData.authenticated || !meData.participant) {
         router.replace("/portal/login");
         return;
@@ -117,42 +125,45 @@ export default function StudentDashboardPage() {
       }
       setParticipant(meData.participant);
 
-      const tasksRes = await fetch("/api/participant/tasks");
-      if (tasksRes.status === 403) {
-        // An admin may have changed the account status after the initial check.
-        router.replace("/portal/status");
-        return;
-      }
-      const tasksData = await tasksRes.json();
-      if (tasksData.ok) {
-        const released =
-          typeof tasksData.missionsReleased === "boolean"
-            ? tasksData.missionsReleased
-            : areMissionsReleased();
-        setMissionsReleased(released);
-        setTasks(released && Array.isArray(tasksData.tasks) ? tasksData.tasks : []);
-      }
-
-      const [breakdownResult, leaderboardResult] = await Promise.allSettled([
-        fetch(`/api/participant/breakdown?participantId=${encodeURIComponent(meData.participant.id)}`).then(async (response) => {
+      // Load score breakdown without blocking the main dashboard UI
+      void fetch(`/api/participant/breakdown?participantId=${encodeURIComponent(meData.participant.id)}`)
+        .then(async (response) => {
           if (!response.ok) throw new Error("Score breakdown request failed.");
-          return await response.json() as ParticipantScoreBreakdown;
-        }),
-        fetch("/api/leaderboard").then(async (response) => {
-          if (!response.ok) throw new Error("Leaderboard request failed.");
-          return await response.json() as LeaderboardResult;
-        }),
+          return (await response.json()) as ParticipantScoreBreakdown;
+        })
+        .then((breakdown) => {
+          setScoreBreakdown(breakdown);
+          setScoreBreakdownError(null);
+        })
+        .catch(() => {
+          setScoreBreakdownError("Score breakdown is unavailable. Refresh to try again.");
+        });
+
+      const [tasksRes, leaderboardResult] = await Promise.allSettled([
+        tasksPromise,
+        leaderboardPromise,
       ]);
 
-      if (breakdownResult.status === "fulfilled") {
-        setScoreBreakdown(breakdownResult.value);
-      } else {
-        setScoreBreakdownError("Score breakdown is unavailable. Refresh to try again.");
+      if (tasksRes.status === "fulfilled") {
+        if (tasksRes.value.status === 403) {
+          router.replace("/portal/status");
+          return;
+        }
+        const tasksData = await tasksRes.value.json();
+        if (tasksData.ok) {
+          const released =
+            typeof tasksData.missionsReleased === "boolean"
+              ? tasksData.missionsReleased
+              : areMissionsReleased();
+          setMissionsReleased(released);
+          setTasks(released && Array.isArray(tasksData.tasks) ? tasksData.tasks : []);
+        }
       }
 
       if (leaderboardResult.status === "fulfilled") {
         setLeaderboardState(leaderboardResult.value.state);
         setActiveParticipantCount(leaderboardResult.value.totalParticipants);
+        setLeaderboardError(null);
       } else {
         setLeaderboardError("Active participant count is unavailable.");
       }
@@ -413,9 +424,10 @@ export default function StudentDashboardPage() {
       }
 
       if (isPreDeadlineEdit) setEditingProofTaskId(null);
+      setSubmittingTaskId(null);
 
-      // Reload tasks & metrics
-      await loadData();
+      // Refresh dashboard data in the background after submission succeeds
+      void loadData();
     } catch (err) {
       setFormInputs((prev) => ({
         ...prev,
@@ -455,7 +467,7 @@ export default function StudentDashboardPage() {
   if (loading || !participant) {
     return (
       <div className={styles.authPage}>
-        <div className={styles.badge}>✦</div>
+        <ECellLogoMark variant="badge" loading priority />
         <p style={{ color: "#9ca3af", fontSize: 14 }}>Loading your ambassador dashboard...</p>
       </div>
     );
@@ -466,9 +478,7 @@ export default function StudentDashboardPage() {
       {/* Top Sticky Navigation */}
       <nav className={styles.navBar}>
         <Link href="/" className={styles.navBrand}>
-          <div className={styles.badge} style={{ width: 36, height: 36, fontSize: 16, margin: 0, borderRadius: 10 }}>
-            ✦
-          </div>
+          <ECellLogoMark variant="nav" priority />
           <div>
             <span className={styles.navBrandText}>Campus Ambassador Portal</span>
             <span className={styles.navBrandSub}>/ Earth-616</span>
@@ -501,7 +511,8 @@ export default function StudentDashboardPage() {
 
       {/* Main Container */}
       <main className={styles.mainContent}>
-        {scoreBreakdown?.isLeaderboardFrozen && (
+        {(scoreBreakdown?.isLeaderboardFrozen ??
+          (leaderboardState?.status === "frozen" || leaderboardState?.status === "final")) && (
           <div className={styles.leaderboardFrozenBanner} role="status">
             <strong>Leaderboard frozen</strong>
             <span>

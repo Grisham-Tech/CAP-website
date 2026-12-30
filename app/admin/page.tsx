@@ -16,6 +16,7 @@ import ParticipantsPanel from "./participants-panel";
 import TasksPanel from "./tasks-panel";
 import ContentPanel from "./content-panel";
 import AuditLogPanel from "./audit-log-panel";
+import { ECellLogoMark } from "@/app/_components/ecell-logo";
 
 function getDrivePreviewUrl(url: string | null | undefined): string | null {
   if (!url) return null;
@@ -90,13 +91,14 @@ export type AdminTeamUser = {
   createdAt: string;
 };
 const chips = [
-  ["all", "All"],
+  ["submitted", "Submitted"],
   ["pending_review", "Pending review"],
   ["approved", "Approved"],
   ["needs_changes", "Needs changes"],
   ["rejected", "Rejected"],
   ["late", "Late"],
   ["missing", "Missing"],
+  ["all", "All student data"],
 ] as const;
 
 const formatIST = (date: string | null) =>
@@ -151,7 +153,7 @@ export default function AdminPage() {
 
   // Filter state (URL-synced)
   const [taskId, setTaskId] = useState(() => getInitialParam("task", "all"));
-  const [status, setStatus] = useState(() => getInitialParam("status", "all"));
+  const [status, setStatus] = useState(() => getInitialParam("status", "submitted"));
   const [search, setSearch] = useState(() => getInitialParam("q", ""));
   const [reviewer, setReviewer] = useState(() => getInitialParam("reviewer", ""));
   const [college, setCollege] = useState(() => getInitialParam("college", ""));
@@ -308,7 +310,7 @@ export default function AdminPage() {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams();
     if (taskId && taskId !== "all") params.set("task", taskId);
-    if (status && status !== "all") params.set("status", status);
+    if (status && status !== "submitted") params.set("status", status);
     if (reviewer) params.set("reviewer", reviewer);
     if (college) params.set("college", college);
     if (search.trim()) params.set("q", search.trim());
@@ -987,7 +989,7 @@ export default function AdminPage() {
 
   const clearAllFilters = () => {
     setTaskId("all");
-    setStatus("all");
+    setStatus("submitted");
     setReviewer("");
     setCollege("");
     setSearch("");
@@ -1044,6 +1046,11 @@ export default function AdminPage() {
     <main className={styles.shell}>
       <header className={styles.topbar}>
         <Link href="/admin" className={styles.brand}>
+          <ECellLogoMark
+            variant="admin-pill"
+            loading={section === "Submissions" && loading && !queue}
+            priority
+          />
           <span>
             <strong>CAP Admin</strong>
             <small>PROGRAM OPERATIONS</small>
@@ -1697,6 +1704,23 @@ export default function AdminPage() {
                     />
                   </label>
                   <select
+                    value={status}
+                    onChange={(event) => {
+                      setStatus(event.target.value);
+                      setPage(1);
+                    }}
+                    aria-label="Filter by submission status or load all student data"
+                  >
+                    <option value="submitted">Submitted only (default)</option>
+                    <option value="pending_review">Pending review</option>
+                    <option value="approved">Approved</option>
+                    <option value="needs_changes">Needs changes</option>
+                    <option value="rejected">Rejected</option>
+                    <option value="late">Late submissions</option>
+                    <option value="missing">Missing only</option>
+                    <option value="all">All student data (incl. Missing)</option>
+                  </select>
+                  <select
                     value={taskId}
                     onChange={(event) => {
                       setTaskId(event.target.value);
@@ -2000,9 +2024,16 @@ export default function AdminPage() {
           )}
         </section>
 
-        {/* Detailed Review Panel (Side-by-side on desktop, sheet on tablet, read-only on mobile) */}
+        {/* Detailed Review Panel (Modal popup on desktop/tablet, full-screen sheet on mobile) */}
         {selected && section === "Submissions" && (
-          <aside className={styles.panel} role="region" aria-label="Submission Review Details">
+          <div
+            className={styles.panelOverlay}
+            onClick={() => setSelected(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Submission Review Details"
+          >
+            <aside className={styles.panel} onClick={(e) => e.stopPropagation()}>
             <div className={styles.panelHead}>
               <div>
                 <span className={styles.eyebrow}>
@@ -2547,7 +2578,8 @@ export default function AdminPage() {
                 ))}
               </section>
             </div>
-          </aside>
+            </aside>
+          </div>
         )}
       </div>
 

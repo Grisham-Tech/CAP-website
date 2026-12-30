@@ -1,4 +1,4 @@
-import { assertSameOrigin, jsonError, readBody } from "@/lib/admin/http";
+import { assertSameOrigin, ensureDynamicConnection, jsonError, readBody } from "@/lib/admin/http";
 import { resubmitSubmission } from "@/lib/admin/store";
 import { ApiError, getParticipantSession } from "@/lib/admin/auth";
 import { requireActiveParticipant } from "@/lib/admin/participant-access";
@@ -9,6 +9,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  await ensureDynamicConnection();
   try {
     assertSameOrigin(request);
 
